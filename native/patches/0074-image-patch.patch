@@ -18,10 +18,10 @@ index dc5bf71..c024461 100644
          victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
 diff --git a/crates/victory-loader/src/imagepatch.rs b/crates/victory-loader/src/imagepatch.rs
 new file mode 100644
-index 0000000..b0fc9b9
+index 0000000..ba8493d
 --- /dev/null
 +++ b/crates/victory-loader/src/imagepatch.rs
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,243 @@
 +//! Byte patches a title image needs before any of its code runs.
 +//!
 +//! A console title carries checks a host cannot satisfy: it may confirm that
@@ -138,26 +138,36 @@ index 0000000..b0fc9b9
 +        }
 +    }
 +
-+    let mut old = 0u32;
-+    // SAFETY: the same mapping; the whole image is made writable for the
-+    // writes and put back to execute-and-read afterwards.
-+    let ok = unsafe {
-+        VirtualProtect(
-+            base as *const c_void,
-+            len,
-+            PAGE_EXECUTE_READWRITE,
-+            &mut old,
-+        )
-+    };
-+    if ok == 0 {
-+        bail!(
-+            "VICTORY_IMAGE_PATCH: VirtualProtect over {len:#x} bytes failed: {}",
-+            std::io::Error::last_os_error()
-+        );
-+    }
++    // Only the pages a patch lands in are made writable, and each is put
++    // back to the protection it had. Protecting the whole image instead is
++    // wrong twice over: `VirtualProtect` reports one previous protection for
++    // the whole range, so restoring it would rewrite every other page's
++    // protection to that of the first, and an image whose code pages have
++    // been made read-only traps on the first instruction it runs.
 +    for patch in &patches {
-+        // SAFETY: checked above to lie inside the mapping, which is now
-+        // writable.
++        let page = 0x1000;
++        let start = base + (patch.rva & !(page - 1));
++        let end = base + (patch.rva + patch.now.len()).next_multiple_of(page);
++        let span = end - start;
++        let mut old = 0u32;
++        // SAFETY: the range lies inside the image the loader mapped and
++        // `span` is its page-rounded length.
++        let ok = unsafe {
++            VirtualProtect(
++                start as *const c_void,
++                span,
++                PAGE_EXECUTE_READWRITE,
++                &mut old,
++            )
++        };
++        if ok == 0 {
++            bail!(
++                "VICTORY_IMAGE_PATCH: VirtualProtect over {span:#x} bytes at {start:#x} failed: {}",
++                std::io::Error::last_os_error()
++            );
++        }
++        // SAFETY: checked above to lie inside the mapping, and the page it
++        // is on is writable now.
 +        unsafe {
 +            std::ptr::copy_nonoverlapping(
 +                patch.now.as_ptr(),
@@ -165,23 +175,19 @@ index 0000000..b0fc9b9
 +                patch.now.len(),
 +            );
 +        }
++        let mut restored = 0u32;
++        // SAFETY: the same range, made writable a moment ago; `old` is the
++        // protection it held before, for exactly this range.
++        unsafe {
++            VirtualProtect(start as *const c_void, span, old, &mut restored);
++            FlushInstructionCache(GetCurrentProcess(), start as *const c_void, span);
++        }
 +        tracing::info!(
 +            rva = format_args!("{:#x}", patch.rva),
 +            was = hex(&patch.was),
 +            now = hex(&patch.now),
 +            "image patch applied"
 +        );
-+    }
-+    let mut restored = 0u32;
-+    // SAFETY: the same mapping, writable a moment ago.
-+    unsafe {
-+        VirtualProtect(
-+            base as *const c_void,
-+            len,
-+            old,
-+            &mut restored,
-+        );
-+        FlushInstructionCache(GetCurrentProcess(), base as *const c_void, len);
 +    }
 +    Ok(())
 +}
