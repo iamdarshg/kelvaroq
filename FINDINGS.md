@@ -211,3 +211,69 @@ under parallelism (`frame::tests::waits_end_on_ticks_and_count_frames` on
 `flips.windows(2).all(...)`, and `watch::ahead::tests::a_managed_page_can_be_staged_until_a_store_or_remap`);
 both pass 3/3 serialised. A red run under the default thread count is not
 evidence of a defect.
+---
+
+## Host memory is the wall, not the title's checks
+
+Measured across three consecutive runs of the same build, changing one thing
+at a time. Every run reached the same fixed checkpoint (identical camera
+`<1846.999878, 147.269882, 5.390000>`, `Camera Front: <-0.000000, 1.000000, 0.000000>`,
+`Current SRL State: Prestream`, `INSTANCE_LIST` around 18,500 of 45,000), so
+the checkpoint is fixed content, not a resource level.
+
+| run | image patch | UMA pool commit | highest frame | ended by |
+|---|---|---|---|---|
+| 02:15 | yes (file) | 6144 MB | **9,019** | host memory |
+| 03:08 | yes (durable) | 6144 MB | 5,970 | the title's own assert |
+| 03:27 | yes (durable) | 3000 MB | 6,528 | host memory |
+
+What the three say together:
+
+1. **The image patch works and is not the thing that fails.** With it, the
+   `GPU Loc Sig` check never fires again (`0x23cf683` count 0 in every run
+   after it). Without it, runs die there at frame ~2,530.
+2. **There is a second assertion reporter** at `0x2215c35`, and it is the same
+   shape: `mov rax,[rip+…]; test rax,rax; je <null write>; call rax`. It is
+   the title reporting an assertion, not a memory fault. Patching the first
+   reporter does not make the title's complaint go away, it moves which
+   recorder is reached first.
+3. **The actual ceiling is host memory.** The engine reached 11,469 MB private
+   with `the PC has 113 MB free and 325 MB left to commit`, then died on
+   `memory allocation of 3507784 bytes failed` (exit `0xc0000409`). The
+   failing allocation is a few MB: it is the last straw, not the load.
+
+Where the host memory goes, at death (`victory_gpu::copystat`):
+`host textures: 7540 alive 2828 MB`, `8756 placed in title memory`,
+`texture slots: 90569 placed`, and `textures picked by index: 9752 uploaded
+(2994 MB), 14505 waiting` — the texture queue is still 14,500 behind when the
+process runs out of address-space commitment to work in.
+
+### The knobs that bound it
+
+- `VICTORY_TEXTURE_BUDGET_MB` caps the indexed upload budget directly
+  (`crates/victory-gpu/src/resource.rs`, `texture_headroom`), overriding the
+  adapter-derived figure. `VICTORY_TEXTURE_ROOM_PERCENT` (default 90, clamp
+  50–97) shifts how much of that budget is left spare.
+- `VICTORY_UMA_POOL_COMMIT_MB` bounds the pool's committed charge. Measured
+  `pool_charge_mib` fell 6143 → 2971 when it was set to 3000, and frames
+  reached went **up** (5,970 → 6,528), so the pool was competing with the
+  texture queue for the same host memory.
+- `VICTORY_LAZY_TEXTURES=0` must stay off. It is the eager-copy regression
+  switch: it took host textures from 1,605 alive / 1,095 MB to 8,011 alive /
+  6,530 MB and produced 79 `no card copy` refusals per run.
+
+### The two host gates in the launcher
+
+the launcher script refuses to launch on either, because both were measured
+to produce a fake crash that costs minutes to reproduce:
+
+- card memory free below `-VramMinMb` (default 6600). The engine's budget
+  comes from DXGI, so another process on the card shrinks it silently and the
+  world buffer falls back to host memory.
+- host RAM free below 3,500 MB or commit left below 2,500 MB. This one exists
+  because the memory wall above kills the engine on an allocation failure, and
+  because a 23.2 GB host running this title has driven `explorer.exe` to zero
+  processes once.
+
+Neither gate is a fix. They stop runs that cannot succeed from being mistaken
+for a regression in the last change.
