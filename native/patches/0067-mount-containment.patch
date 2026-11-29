@@ -1,0 +1,43 @@
+diff --git a/crates/victory-hle/src/modules/files.rs b/crates/victory-hle/src/modules/files.rs
+index 3fbd486..ac8b0ed 100644
+--- a/crates/victory-hle/src/modules/files.rs
++++ b/crates/victory-hle/src/modules/files.rs
+@@ -165,6 +165,38 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+         out.push(b'\\'.into());
+     }
+     let verbatim = !prefix.is_empty();
++    // A short path still has to obey the console's rule that `..` stops at the
++    // volume root: `T:\..\x` is `T:\x` on the console, but the host API would
++    // normalise the raw text up into the mount's PARENT, so a title path could
++    // reach outside its own package. Only paths that actually contain a `..`
++    // component need rewriting; everything else keeps the title's own text
++    // (and its choice of separator) untouched, as before.
++    let dot = u16::from(b'.');
++    let climbs = !verbatim && tail.split(|c| SEPARATORS.contains(c)).any(|p| p == [dot, dot]);
++    if climbs {
++        let mut parts: Vec<&[u16]> = Vec::new();
++        for part in tail.split(|c| SEPARATORS.contains(c)) {
++            match part {
++                [] => {}
++                [d] if *d == dot => {}
++                [d, e] if [*d, *e] == [dot; 2] => {
++                    // At the mount root there is nothing left to pop: the root
++                    // absorbs the step, exactly as the console's volume root
++                    // does.
++                    parts.pop();
++                }
++                _ => parts.push(part),
++            }
++        }
++        for part in parts {
++            if out.last() != Some(&u16::from(b'\\')) {
++                out.push(b'\\'.into());
++            }
++            out.extend_from_slice(part);
++        }
++        out.push(0);
++        return Some(out);
++    }
+     out.extend(tail.iter().map(|&c| {
+         if verbatim && c == u16::from(b'/') {
+             b'\\'.into()

@@ -1,0 +1,37 @@
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+index 068fb77..09c67f6 100644
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -1058,10 +1058,11 @@ pub(super) fn start_warmup() {
+                     }
+                 };
+                 let mut verified = HashMap::new();
+-                for (key, count) in rows {
+-                    if count == 0 {
+-                        break;
+-                    }
++                // A zero count means "unseen this run, rank last", not "drop
++                // it": replaying it costs one file read, and NOT replaying it
++                // costs a compile inside a later frame. `rank` has already
++                // ordered the zeros behind every observed recipe.
++                for (key, _count) in rows {
+                     match read_recipe(&dir, &key, &mut verified) {
+                         Ok(p) => {
+                             let entry = register(Arc::new(p));
+@@ -1108,7 +1109,15 @@ fn save_entries(dir: &Path, entries: Vec<Arc<WarmEntry>>) -> io::Result<()> {
+         Err(e) if e.kind() == io::ErrorKind::InvalidData => Vec::new(),
+         result => result?,
+     };
+-    // An entry unseen this run remains available behind every observed one.
++    // An entry unseen this run stays in the file with a count of 0, so that it
++    // ranks behind every observed one (see `rank`). It must still be REPLAYED:
++    // the loop below used to `break` at the first zero count, which turned
++    // "rank last" into "never replay again". Every run that did not reach some
++    // part of the world - which was every run, while the intro still aborted -
++    // permanently demoted that part's recipes, and the next run recompiled them
++    // one pipeline at a time inside the frame (measured: 1,176 `first bind`
++    // compilations and 1,208 ms of compilation in a 4.5 minute run). Zero is a
++    // RANK, not a tombstone: `save_entries` writes 0 for exactly this reason.
+     let mut rows: HashMap<_, _> = prior.into_iter().map(|(key, _)| (key, 0)).collect();
+     let mut shaders = HashSet::new();
+     for entry in entries {
