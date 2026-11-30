@@ -1,0 +1,103 @@
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index f07963d..999d9ee 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1672,6 +1672,37 @@ struct ColdCopy {
+     used: u64,
+     observed: u64,
+     submitted: u64,
++    observed_at: std::time::Instant,
++}
++
++/// The most a frame is assumed to take when an age in frames is turned into
++/// an age in time. 60 a second, rounded up so the time path is the slower of
++/// the two and can never release something the frame path would have kept.
++#[cfg(windows)]
++const NOMINAL_FRAME_MILLIS: u64 = 17;
++
++/// Whether a copy first seen unobserved `age` ago may be released.
++///
++/// The age used to be counted in frames alone, which fails in the one regime
++/// it exists for. A world that collapses takes seconds a frame, so `age` at
++/// 120 was many minutes of wall clock and nothing ever went cold: the copies
++/// stayed, the queue behind them grew, and the run died of the same host
++/// memory the eviction was added to relieve. A frame count is a proxy for
++/// elapsed time, and the proxy breaks exactly when frames stop being short,
++/// so the time is now measured as well.
++///
++/// Release needs `frame_age >= age` OR `elapsed >= age` at a nominal frame
++/// rate. Either one alone. The correctness guard is `submitted`/`finished`
++/// in `reclaim`, not this: this only decides when a copy has been unobserved
++/// long enough that no list recorded after the observation can still name it.
++fn cold_enough(frame_age: u64, elapsed: std::time::Duration, age: u64) -> bool {
++    if age == 0 {
++        return false;
++    }
++    if frame_age >= age {
++        return true;
++    }
++    elapsed.as_millis() as u64 >= age.saturating_mul(NOMINAL_FRAME_MILLIS)
+ }
+ 
+ #[cfg(windows)]
+@@ -1712,7 +1743,10 @@ impl ColdTextures {
+             let Some(copy) = self.copies.front() else {
+                 break;
+             };
+-            if frame.saturating_sub(copy.observed) < age || finished < copy.submitted {
++            if finished < copy.submitted {
++                break;
++            }
++            if !cold_enough(frame.saturating_sub(copy.observed), copy.observed_at.elapsed(), age) {
+                 break;
+             }
+             let copy = self.copies.pop_front().unwrap();
+@@ -1775,6 +1809,7 @@ impl ColdTextures {
+                     used,
+                     observed: frame,
+                     submitted,
++                    observed_at: std::time::Instant::now(),
+                 });
+             }
+         }
+@@ -4733,4 +4768,40 @@ mod host_commit_gate {
+         assert!(!super::commit_verdict(Some(0), 1_536 * mib), "nothing free");
+         assert!(super::commit_verdict(None, 1_536 * mib), "a host that will not answer is not full");
+     }
++
++    /// The age that decides when a host copy may be released was counted in
++    /// frames alone, and frames stop being a usable clock exactly when
++    /// reclamation matters: a world that collapses takes seconds a frame, so
++    /// 120 frames was many minutes of wall clock and nothing ever went cold.
++    /// This pins both halves — the frame path still works, and a long frame
++    /// clock lets a copy go even when very few frames have passed.
++    #[test]
++    fn a_collapsed_frame_clock_still_lets_a_copy_go_cold() {
++        use std::time::Duration;
++        let age = 120u64;
++
++        // The healthy case: 120 short frames is enough, as it always was.
++        assert!(super::cold_enough(age, Duration::from_millis(0), age), "120 frames at any speed");
++        assert!(super::cold_enough(age + 1, Duration::ZERO, age), "more frames than the age");
++        assert!(!super::cold_enough(age - 1, Duration::ZERO, age), "one frame short is not enough");
++
++        // The collapsed case: three frames have passed, but two seconds each.
++        // Under the old rule this stayed warm forever.
++        assert!(
++            super::cold_enough(3, Duration::from_secs(6), age),
++            "three frames of two seconds is six seconds and must go cold"
++        );
++        assert!(
++            !super::cold_enough(3, Duration::from_secs(1), age),
++            "three fast frames is under the age and must stay warm"
++        );
++
++        // The boundary, in the units the constant states.
++        let nominal = age * super::NOMINAL_FRAME_MILLIS;
++        assert!(super::cold_enough(0, Duration::from_millis(nominal), age), "exactly at the line");
++        assert!(!super::cold_enough(0, Duration::from_millis(nominal - 1), age), "one ms short");
++
++        // Zero means reclamation is off, whatever the clock says.
++        assert!(!super::cold_enough(u64::MAX, Duration::from_secs(86_400), 0), "off stays off");
++    }
+ }
