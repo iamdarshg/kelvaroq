@@ -373,7 +373,7 @@ running beside a launch.
 
 ### The two host gates in the launcher
 
-the launcher script refuses to launch on either, because both were measured
+The launcher script refuses to launch on either, because both were measured
 to produce a fake crash that costs minutes to reproduce:
 
 - card memory free below `-VramMinMb` (default 6600). The engine's budget
@@ -392,3 +392,34 @@ to produce a fake crash that costs minutes to reproduce:
 
 Neither gate is a fix. They stop runs that cannot succeed from being mistaken
 for a regression in the last change.
+
+### The day the patch was built and never applied
+
+`VICTORY_IMAGE_PATCH` was implemented, tested, committed and installed, and then
+**not set by any launcher** — so every run after the build still died at
+`0x23cf683` with the fix present in the binary and inert. The engine logged
+nothing about it, because a variable that is absent is not an error: the patch
+list is simply empty and the run is a normal run.
+
+It was caught by asking the log a question with a definite answer rather than by
+reading the code again:
+
+```
+Select-String $log -Pattern 'image patch applied'   -> no line
+Select-String $log -Pattern '0x23cf683'             -> 4 hits
+Select-String launcher -Pattern 'VICTORY_IMAGE_PATCH' -> no line
+```
+
+Three greps, and the contradiction is visible. The general form is worth keeping:
+**when a fix does not change behaviour, prove the switch is reaching the process
+before investigating the fix.** The build already had a habit of being verified
+by ASCII-scanning the binary for its new string; that proves the code is *in*
+there and says nothing about whether it ever runs.
+
+The launcher now sets it, and its settings block prints the value, with the
+failure mode spelled out (`NONE - runs will die at 0x23cf683`) so an absent
+patch is visible before the run rather than after it.
+
+```
+$env:VICTORY_IMAGE_PATCH = '0x23cf670:7511:eb1c'
+```
