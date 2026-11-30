@@ -32,7 +32,7 @@ index da596eb..eefe308 100644
 +#[cfg(test)]
 +mod host_verify_tests;
 diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
-index 278965b..044708f 100644
+index 278965b..882ee2f 100644
 --- a/crates/victory-hle/src/modules/xmem.rs
 +++ b/crates/victory-hle/src/modules/xmem.rs
 @@ -360,6 +360,26 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
@@ -73,7 +73,7 @@ index 278965b..044708f 100644
  pub extern "system" fn XMemAllocatePhysicalPages(
      flags: u64,
      count: *mut usize,
-@@ -561,21 +583,42 @@ fn allocate_physical(flags: u64, count: *mut usize, pages: *mut usize, pool: boo
+@@ -561,21 +583,47 @@ fn allocate_physical(flags: u64, count: *mut usize, pages: *mut usize, pool: boo
      let slab = if pool { 64 * MIB / PAGE } else { n };
      let mut sections = Vec::new();
      let mut charged = 0;
@@ -100,7 +100,12 @@ index 278965b..044708f 100644
 +        // dereferenced it. The same pages served in finer pieces are the
 +        // same pages; only the batching differs.
 +        let mut made = None;
-+        for count_pages in slab_attempts(want) {
++        // Only the pool may be served short: its slabs are an internal
++        // layout choice of ours. A non-pool request is the title asking for
++        // exactly `n` pages, and giving it fewer while `count` still says
++        // `n` would be a worse lie than refusing.
++        let attempts: Vec<usize> = if pool { slab_attempts(want).collect() } else { vec![want] };
++        for count_pages in attempts {
 +            let bytes = count_pages * PAGE;
 +            let mut charge = if pool && !on_wine() { victory_gpu::PoolCommit::reserve(bytes as u64) } else { None };
 +            let mut committed = on_wine() || charge.is_some();
@@ -128,7 +133,7 @@ index 278965b..044708f 100644
          victory_gpu::title_memory_section(handle as usize, bytes as u64, committed);
          if let Some(charge) = charge { charge.attach(handle as usize); }
          let section = Arc::new(Section::new(handle, count_pages, persistent_views(), pool && committed));
-@@ -584,6 +627,7 @@ fn allocate_physical(flags: u64, count: *mut usize, pages: *mut usize, pool: boo
+@@ -584,6 +632,7 @@ fn allocate_physical(flags: u64, count: *mut usize, pages: *mut usize, pool: boo
          if lazy::enabled() { section.pool_view(); }
          sections.push((count_pages, section));
          if committed { charged += bytes; }
@@ -136,7 +141,7 @@ index 278965b..044708f 100644
      }
      if pool {
          tracing::info!(requested_bytes = size, committed_bytes = charged, slabs = sections.len(),
-@@ -2044,4 +2088,28 @@ mod tests {
+@@ -2044,4 +2093,28 @@ mod tests {
          assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
          assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
      }
