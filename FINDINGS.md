@@ -881,3 +881,47 @@ python 1,173, floorp 866, floorp 837.
 
 `XMemGetWorkingSetStatistics` was called **zero** times, so the title never asks
 its budget and no console flag can change what it budgets from.
+
+## A gate you can override is not a gate
+
+The commit gate refused correctly for hours and was then overridden, by hand,
+into a run that could not start. The evidence is small and complete:
+
+```
+card           7810 MB free of 8188 MB (147 MB in use)     <- the card was fine
+REFUSING TO LAUNCH ... (not reached: the host override was passed)
+```
+
+The launcher was called as `-CommitMinMb 3000`. The engine mapped its pool into
+**27 MB** of remaining commit, failed on a 64 MiB slab, and died:
+
+```
+VIctory: Windows commit limit reached while committing 67108864 bytes
+System commit: 54753 MiB of 54780 MiB in use
+```
+131 log lines, **zero fps lines** — it never presented a frame. The measured
+peak on this host is 12,337 MB private, so a run admitted with 3,000 MB of
+commit free is doomed before the window opens, and the only thing the admission
+produced was a 4-minute wait and a misleading log.
+
+The launcher now has a floor of 12,000 MB that a per-call override cannot go
+below unless a separate `-AllowUndersized` switch is passed, and when it fires
+it says what the floor is, what was asked for, and why the difference matters.
+The override still exists, because a deliberately short diagnostic run is a real
+need — but "admit this one anyway" is now a second, visible decision instead of a
+silent consequence of reusing a tuning parameter.
+
+Worth stating plainly because it cost the most time of anything in this session:
+**a diagnostic run that dies during startup produces evidence that looks exactly
+like evidence about the failure you were chasing.** The startup death here was
+read as a new crash class for several minutes before the log length gave it
+away — 131 lines is not a run.
+
+### A cheap check that catches this in one line
+
+```
+(Select-String -Path $log -Pattern 'fps,' -AllMatches | Measure-Object).Count
+```
+
+Zero means the run never rendered. Check it before drawing any conclusion from a
+log, because every other number in a startup death is noise.
