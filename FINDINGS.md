@@ -816,3 +816,64 @@ no explanation attached, repeatedly, across dozens of attempts.
 That is the next thing to run, and it needs no code change: one launch with
 `VICTORY_D3D12_DEBUG=1` should turn "the parameter is incorrect" into the name
 of the parameter.
+
+## The producer, found: a refused page mapping, and the size it asked for
+
+With the boundary line in place, the first run that reached the wall said it in
+one line, immediately after the cause underneath:
+
+```
+WARN victory_hle::modules::xmem: XMemMapPhysicalPages refused: the title is
+  given null and will carry a sentinel address=0xe1c800000 pages=99776
+
+VIctory: Windows commit limit reached while committing 67108864 bytes of
+  physical pages: The paging file is too small for this operation to complete.
+  (os error 1455)
+System commit: 54753 MiB of 54780 MiB in use.
+Close other applications or increase the Windows paging file size, then retry.
+```
+
+So the chain is closed end to end:
+
+1. The title asks for **99,776 pages (6.4 GB) in one `XMemMapPhysicalPages`
+   call**, at `0xe1c800000` — the UMA pool's base, which is the same address an
+   earlier run reported as `victory_gpu::queue: a page mapping failed
+   pool=0xe1c800000`.
+2. `VirtualAlloc(MEM_COMMIT)` on that range is charged against the Windows
+   commit limit **all at once**, not as pages are touched.
+3. The limit is 53,748 MB with 36,194 MB already committed by other processes,
+   so a 6.4 GB charge fails with `ERROR_COMMITMENT_LIMIT`.
+4. `XMemMapPhysicalPages` returns null; the title stores a sentinel.
+5. Readers that test for zero dereference `0xffffffffffffffff`.
+
+The reader sites were symptoms three levels removed from the cause. This is why
+patching them produced new sites each time.
+
+### What is and is not a layer defect here
+
+Not a layer defect: the title legitimately maps a 6.4 GB range in one call, and
+`MEM_COMMIT` charging the whole range up front is Windows semantics. A console
+with 13.5 GB reserved for the title has no such charge against a shared limit.
+
+A layer defect, and worth stating: the section already tracks a per-page
+committed bitmap (`Section::is_committed`, `Section::note_committed`), so the
+machinery for committing a run incrementally exists — but `Section::commit`
+calls `commit(at, n * PAGE)` for the whole run, so the peak charge is the whole
+run. Committing in blocks would not conjure the memory, but it would turn one
+all-or-nothing 6.4 GB charge into a progressive one that fails at a named block
+rather than failing the entire mapping.
+
+The pagefiles cannot be raised from this session: it is not elevated, and the
+configured `initial 16 MB` on all three is why allocation lags a burst. That is
+a user-side action.
+
+### Measured host state at the moment of failure, and later
+
+At failure: `System commit: 54753 MiB of 54780 MiB in use`. Measured separately
+with the engine dead: limit 53,748 MB, in use 36,194 MB, free 17,554 MB; RAM
+23,764 MB with 8,012 MB free. The largest commit holders were all outside the
+engine: node 2,581 MB, python 2,255, python 1,951, python 1,707, node 1,406,
+python 1,173, floorp 866, floorp 837.
+
+`XMemGetWorkingSetStatistics` was called **zero** times, so the title never asks
+its budget and no console flag can change what it budgets from.
