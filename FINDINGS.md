@@ -300,7 +300,7 @@ the address space the pool reserves; that stays at the requested size.
 `memory map` costs 2,291 ms for 107,378 regions, which is why it is one line
 every 30 s and off with `VICTORY_MEMORY_MAP=0`.
 
-### The growth is a leak, not a plateau — measured
+### The growth is streaming, not a leak — measured both ways
 
 Private bytes over the run that died, sampled every ~15 s: 7,050 → 7,421 →
 8,818 → 9,114 → 9,552 → 9,856 → 9,909 → 10,461 → 10,913 → 11,620 → **12,142 MB**
@@ -315,16 +315,30 @@ in 3m 22s, i.e. about 24 MB/s, monotone. Which counter tracks it:
 | host lists alive | 0 | 0 | +0 |
 
 So the pool is flat and the two growing items are the host copies of textures
-and the title's own texture storage as it streams in. Neither is a runaway
-allocator: the run was pulling textures off a 33 MB/s link the whole time, and
-3m 22s × 33 MB/s ≈ 6.6 GB, which is the order of the growth. **A slower
-streaming rate therefore also looks like a slower leak.** The distinguishing
-test is a run left idle on the account picker, where nothing streams: if
-private bytes still climb there, it is a leak.
+and the title's own texture storage as it streams in. **A slower streaming rate
+therefore also looks like a slower leak**, which is why the counter table alone
+cannot tell the two apart.
 
-That test has not been run yet — the card was held by another process for the
-whole of this pass, and the launcher's card gate refuses below 6,600 MB free
-(for good reason: a smaller DXGI budget is itself the crash).
+**The distinguishing test, now run.** Idle on the account picker for 130 s with
+no keys pressed, so nothing streams:
+
+```
+private   9,459 -> 9,744 MB   (+285 MB in 130 s = 2.2 MB/s)
+working   7,737 -> 5,620 MB
+commit    9,468 -> 9,746 MB
+fps       30.0 / 33.3 ms, 13 draws/frame, no crash
+```
+
+Versus **24 MB/s** in the streaming run — a factor of eleven. Then the same
+process was driven into the world and grew **3,015 MB in 78 s ≈ 38 MB/s** before
+dying. The rate tracks the streaming rate 1:1 and collapses to noise when
+nothing streams, so **the growth is streaming, not a leak**, and the earlier
+"it is a leak" reading of this section was wrong.
+
+The operational consequence is the one that matters: **nothing in the layer can
+be tuned to make the peak smaller, because the peak is the working set the
+title asks for.** What can be done is bound what the layer *adds* on top of it
+(see the commit gate below) and give the run enough commit to finish.
 
 ### Watching the two figures side by side
 
@@ -392,6 +406,52 @@ to produce a fake crash that costs minutes to reproduce:
 
 Neither gate is a fix. They stop runs that cannot succeed from being mistaken
 for a regression in the last change.
+
+### The gate that was missing from the layer itself
+
+Both launcher gates above are *admission* tests: they run before the engine
+starts and refuse the launch. The layer had no equivalent inside itself, and
+that gap is a bug in its own right.
+
+`crates/victory-gpu/src/resource.rs` `room()` decides whether the indexed
+texture queue may take another host copy. It read:
+
+```rust
+pub(crate) fn room() -> bool {
+    texture_headroom(false) != 0
+}
+```
+
+`texture_headroom` is a **card** test — how much VRAM the budget has left. So
+the queue stopped when the card was full and never when the *host* was. The
+file also already contained `available_physical_ram()` in
+`crates/victory-gpu/src/host.rs`, reading `ullAvailPhys`; a grep for callers
+returned none. The gate was written and then never wired.
+
+The measured consequence: a run grew the indexed queue to 17,291 entries
+waiting for host memory while the machine had 583 MB of commit left, and died
+on an allocation of 3.5 MB. The layer was making copies it could not back.
+
+The fix is the conjunction, and it consults **commit, not physical RAM**,
+because RAM plus the pagefiles is the real limit and a reservation backed by a
+pagefile still counts:
+
+```rust
+pub(crate) fn room() -> bool {
+    texture_headroom(false) != 0 && host_commit_ok()
+}
+```
+
+`host_commit_ok()` compares `ullAvailPageFile` (new
+`available_commit()` in `host.rs`) against `VICTORY_HOST_COMMIT_FLOOR_MB`,
+default 1536. A host that will not report its commitment is treated as having
+room, so the gate can never wedge a platform that does not expose the figure.
+Setting the variable to `0` disables it.
+
+This is also the answer to "why not just lower every budget until it fits": the
+queue was not over its own budget, it was over the machine's, and no
+layer-side MB figure can see that. The gate has to ask the OS at the moment of
+the copy.
 
 ### The day the patch was built and never applied
 

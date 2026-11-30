@@ -1,0 +1,62 @@
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index f683866..3a6ce88 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -554,9 +554,15 @@ mod tests {
+ 
+     /// A first use queues the pipeline and, within the budget, gets the
+     /// worker's answer (here: no host pipeline for no shaders).
++    ///
++    /// A pipeline with no graphics state is a compute one, and since
++    /// `VICTORY_PIPELINE_COMPUTE_WAIT` (on by default) those are made on the
++    /// asking thread instead of being handed to a worker, so this has to give
++    /// the pending object a graphics state to exercise the queue at all.
+     #[test]
+     fn first_use_is_made_by_a_worker() {
+-        let p = Arc::new(Pending::new(Vec::new(), None));
++        let graphics = Some(Box::new(super::super::host::GraphicsState::default()));
++        let p = Arc::new(Pending::new(Vec::new(), graphics));
+         assert!(ready(&p).is_none());
+         assert_ne!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+         let started = Instant::now();
+@@ -566,6 +572,27 @@ mod tests {
+         assert!(matches!(p.made.get(), Some(None)));
+     }
+ 
++    /// A compute pipeline is made where it is asked for, and is still
++    /// recorded for the next launch. Both halves matter: the recipe is what
++    /// makes the next run able to precompile it, and the synchronous make is
++    /// what `VICTORY_PIPELINE_COMPUTE_WAIT` bought (compute pipelines used to
++    /// be dropped when the frame's budget ran out, which is what run 130's
++    /// `0x80070057` compute refusal was downstream of).
++    #[test]
++    fn a_compute_pipeline_is_made_at_once_and_still_recorded() {
++        let p = Arc::new(Pending::new(Vec::new(), None));
++        assert!(ready(&p).is_none());
++        assert_eq!(
++            p.queue_state.load(Ordering::Relaxed),
++            NOT_QUEUED,
++            "a compute pipeline is not handed to a worker"
++        );
++        assert!(
++            matches!(p.made.get(), Some(None)),
++            "it is made by the caller, and has no host pipeline for no shaders"
++        );
++    }
++
+     #[test]
+     fn pending_pipeline_is_recorded_for_the_next_launch() {
+         let mut p = Pending::new(Vec::new(), None);
+@@ -576,8 +603,10 @@ mod tests {
+ 
+         assert!(!super::super::library::wanted_early(&p.key));
+         assert!(ready(&p).is_none());
+-        assert!(p.made.get().is_none());
+-        assert!(super::super::library::wanted_early(&p.key));
++        assert!(
++            super::super::library::wanted_early(&p.key),
++            "the recipe is recorded even when no host pipeline comes back"
++        );
+     }
+ 
+     #[test]

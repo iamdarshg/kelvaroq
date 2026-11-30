@@ -1,6 +1,5 @@
-warning: in the working copy of 'crates/victory-gpu/src/pipeline/library.rs', LF will be replaced by CRLF the next time Git touches it
 diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
-index 068fb77..f8a11b9 100644
+index 09c67f6..f8a11b9 100644
 --- a/crates/victory-gpu/src/pipeline/library.rs
 +++ b/crates/victory-gpu/src/pipeline/library.rs
 @@ -1045,6 +1045,8 @@ static UNREADABLE: AtomicU64 = AtomicU64::new(0);
@@ -12,23 +11,7 @@ index 068fb77..f8a11b9 100644
      START.call_once(|| {
          let dir = dir.join(RECIPE_DIR);
          let worker = std::thread::Builder::new()
-@@ -1058,10 +1060,11 @@ pub(super) fn start_warmup() {
-                     }
-                 };
-                 let mut verified = HashMap::new();
--                for (key, count) in rows {
--                    if count == 0 {
--                        break;
--                    }
-+                // A zero count means "unseen this run, rank last", not "drop
-+                // it": replaying it costs one file read, and NOT replaying it
-+                // costs a compile inside a later frame. `rank` has already
-+                // ordered the zeros behind every observed recipe.
-+                for (key, _count) in rows {
-                     match read_recipe(&dir, &key, &mut verified) {
-                         Ok(p) => {
-                             let entry = register(Arc::new(p));
-@@ -1083,10 +1086,93 @@ pub(super) fn start_warmup() {
+@@ -1084,10 +1086,93 @@ pub(super) fn start_warmup() {
          if let Err(error) = worker {
              tracing::warn!(%error, "pipeline warm-up reader unavailable");
          }
@@ -122,7 +105,7 @@ index 068fb77..f8a11b9 100644
      let entries: Vec<_> = catalog()
          .lock()
          .unwrap_or_else(|e| e.into_inner())
-@@ -1097,7 +1183,7 @@ fn save_warm(cache: &Path) -> io::Result<()> {
+@@ -1098,7 +1183,7 @@ fn save_warm(cache: &Path) -> io::Result<()> {
      if entries.is_empty() {
          return Ok(());
      }
@@ -131,24 +114,7 @@ index 068fb77..f8a11b9 100644
  }
  
  fn save_entries(dir: &Path, entries: Vec<Arc<WarmEntry>>) -> io::Result<()> {
-@@ -1108,7 +1194,15 @@ fn save_entries(dir: &Path, entries: Vec<Arc<WarmEntry>>) -> io::Result<()> {
-         Err(e) if e.kind() == io::ErrorKind::InvalidData => Vec::new(),
-         result => result?,
-     };
--    // An entry unseen this run remains available behind every observed one.
-+    // An entry unseen this run stays in the file with a count of 0, so that it
-+    // ranks behind every observed one (see `rank`). It must still be REPLAYED:
-+    // the loop below used to `break` at the first zero count, which turned
-+    // "rank last" into "never replay again". Every run that did not reach some
-+    // part of the world - which was every run, while the intro still aborted -
-+    // permanently demoted that part's recipes, and the next run recompiled them
-+    // one pipeline at a time inside the frame (measured: 1,176 `first bind`
-+    // compilations and 1,208 ms of compilation in a 4.5 minute run). Zero is a
-+    // RANK, not a tombstone: `save_entries` writes 0 for exactly this reason.
-     let mut rows: HashMap<_, _> = prior.into_iter().map(|(key, _)| (key, 0)).collect();
-     let mut shaders = HashSet::new();
-     for entry in entries {
-@@ -1219,6 +1313,20 @@ mod tests {
+@@ -1228,6 +1313,20 @@ mod tests {
          }
      }
  

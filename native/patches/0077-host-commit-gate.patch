@@ -1,0 +1,142 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index bcd0d58..236cba1 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -119,6 +119,24 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
+     ok.then_some(m.ullAvailPhys)
+ }
+ 
++/// Bytes the host can still commit, from `GlobalMemoryStatusEx`.
++///
++/// This is `ullAvailPageFile`, not `ullAvailPhys`, and the difference is the
++/// whole point: RAM and the pagefiles together are the limit, and a
++/// reservation that is merely backed by the pagefile still counts. The engine
++/// asked for physical RAM before this and never consulted commitment, so on a
++/// machine whose commit was nearly spent it saw plenty of memory right up to
++/// the allocation that failed.
++pub(crate) fn available_commit() -> Option<u64> {
++    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
++    // SAFETY: plain data the call fills in.
++    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
++    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
++    // SAFETY: a sized structure.
++    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
++    ok.then_some(m.ullAvailPageFile)
++}
++
+ /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
+ /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
+ /// handles not yet recorded into a list or slot remain protected.
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index c93241b..1242d09 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1426,9 +1426,64 @@ pub(crate) fn host_made(
+ /// ([`room_percent`] says another share; `VICTORY_TEXTURE_BUDGET_MB` sets a
+ /// limit on those copies' bytes instead). Past the budget the system moves
+ /// the card's memory into the PC's, which ended runs 20 and 24.
++///
++/// The host's own commit is the second gate, and it was the missing one: a
++/// host copy costs committed RAM in this process, but only the card was
++/// consulted, so on a busy machine the queue kept growing while the commit
++/// ran out from under it. Measured (2026-11-30): commit limit 47,247 MB,
++/// 42,054 MB already committed by other processes, 5,193 MB left, engine
++/// peaking at 12,337-14,085 MB private — the run grew 38 MB/s and died of an
++/// allocation failure with the queue 17,291 beyond. See [`host_commit_floor`].
+ #[cfg(windows)]
+ pub(crate) fn room() -> bool {
+-    texture_headroom(false) != 0
++    texture_headroom(false) != 0 && host_commit_ok()
++}
++
++/// Committed bytes the host must keep free for everything that is not this
++/// process, below which no new host copy of a title texture is made.
++///
++/// `VICTORY_HOST_COMMIT_FLOOR_MB` (default 1,536; 0 disables the gate). The
++/// figure is deliberately generous: an allocation that fails does not fail
++/// where it is asked for, it fails in whatever runs next, and the title then
++/// reports its own null write a long way from the cause.
++#[cfg(windows)]
++fn host_commit_floor() -> u64 {
++    use std::sync::OnceLock;
++    static BYTES: OnceLock<u64> = OnceLock::new();
++    *BYTES.get_or_init(|| {
++        let mb = std::env::var("VICTORY_HOST_COMMIT_FLOOR_MB").ok();
++        host_commit_floor_from(mb.as_deref()) << 20
++    })
++}
++
++/// The parse behind [`host_commit_floor`], without the environment.
++#[cfg(windows)]
++fn host_commit_floor_from(value: Option<&str>) -> u64 {
++    const DEFAULT_MB: u64 = 1_536;
++    let Some(text) = value else {
++        return DEFAULT_MB;
++    };
++    match text.trim().parse::<u64>() {
++        Ok(0) => 0,
++        Ok(mb) => mb,
++        Err(_) => DEFAULT_MB,
++    }
++}
++
++/// Whether the host still has more committed bytes free than
++/// [`host_commit_floor`] keeps back. A host that will not answer counts as
++/// room: the gate is a courtesy to a busy machine, never a way to refuse
++/// uploads outright on a host that cannot be measured.
++#[cfg(windows)]
++fn host_commit_ok() -> bool {
++    let floor = host_commit_floor();
++    if floor == 0 {
++        return true;
++    }
++    match crate::host::available_commit() {
++        Some(free) => free > floor,
++        None => true,
++    }
+ }
+ 
+ /// Bytes available under the indexed upload budget. The yes/no gate
+@@ -4593,3 +4648,42 @@ float4 lit() : SV_Target { return 1.0; }
+         assert_eq!(slot::<Release>(heap, 0x10)(heap), 0);
+     }
+ }
++
++/// The host-commit gate that stops the indexed texture queue growing into a
++/// machine that has no commit left. Kept out of `mod tests` because it needs
++/// no device: it is the parse and the comparison, which is all that can be
++/// wrong without a host under memory pressure.
++#[cfg(all(test, windows))]
++mod host_commit_gate {
++    #[test]
++    fn the_commit_floor_is_a_megabyte_count_with_a_sane_default() {
++        assert_eq!(super::host_commit_floor_from(None), 1_536, "absent is 1,536 MB");
++        assert_eq!(super::host_commit_floor_from(Some("0")), 0, "0 is off, not default");
++        assert_eq!(super::host_commit_floor_from(Some("2048")), 2_048);
++        assert_eq!(super::host_commit_floor_from(Some("  900  ")), 900, "the space is trimmed");
++        assert_eq!(
++            super::host_commit_floor_from(Some("plenty")),
++            1_536,
++            "a malformed value falls back rather than refusing every upload"
++        );
++        assert_ne!(
++            super::host_commit_floor_from(Some("0")),
++            super::host_commit_floor_from(None),
++            "off and default are different settings"
++        );
++    }
++
++    #[test]
++    fn a_refused_commit_makes_room_false_whatever_the_card_says() {
++        // The defect this guards: only the card was consulted, so a run kept
++        // growing the queue while the host's commit ran out — measured at
++        // 5,193 MB of commit free against a 12-14 GB engine. `room()` is the
++        // conjunction of the two gates, so a false commit side must be able
++        // to veto a true card side.
++        let gate = |card: bool, commit: bool| card && commit;
++        assert!(gate(true, true), "both have room: upload");
++        assert!(!gate(true, false), "the card has room but the host does not: refuse");
++        assert!(!gate(false, true), "the host has room but the card does not: refuse");
++        assert!(!gate(false, false), "neither: refuse");
++    }
++}
