@@ -1,0 +1,171 @@
+warning: in the working copy of 'crates/victory-gpu/src/pipeline/library.rs', LF will be replaced by CRLF the next time Git touches it
+diff --git a/crates/victory-gpu/src/pipeline/library.rs b/crates/victory-gpu/src/pipeline/library.rs
+index 068fb77..f8a11b9 100644
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -1045,6 +1045,8 @@ static UNREADABLE: AtomicU64 = AtomicU64::new(0);
+ pub(super) fn start_warmup() {
+     static START: std::sync::Once = std::sync::Once::new();
+     let Some(dir) = DIR.get() else { return };
++    // The cache ROOT, for the publication lock; the reader wants the subfolder.
++    let root = dir.clone();
+     START.call_once(|| {
+         let dir = dir.join(RECIPE_DIR);
+         let worker = std::thread::Builder::new()
+@@ -1058,10 +1060,11 @@ pub(super) fn start_warmup() {
+                     }
+                 };
+                 let mut verified = HashMap::new();
+-                for (key, count) in rows {
+-                    if count == 0 {
+-                        break;
+-                    }
++                // A zero count means "unseen this run, rank last", not "drop
++                // it": replaying it costs one file read, and NOT replaying it
++                // costs a compile inside a later frame. `rank` has already
++                // ordered the zeros behind every observed recipe.
++                for (key, _count) in rows {
+                     match read_recipe(&dir, &key, &mut verified) {
+                         Ok(p) => {
+                             let entry = register(Arc::new(p));
+@@ -1083,10 +1086,93 @@ pub(super) fn start_warmup() {
+         if let Err(error) = worker {
+             tracing::warn!(%error, "pipeline warm-up reader unavailable");
+         }
++        start_recipe_saver(root);
+     });
+ }
+ 
++/// How often the recipe list is rewritten while the title runs.
++///
++/// This is deliberately much shorter than `save`'s `SAVE_EVERY` (20 s), because
++/// the two have different jobs. `save` also republishes the compiled-pipeline
++/// library, which is hundreds of megabytes, so it is rate-limited; the recipe
++/// list is a few hundred kilobytes of hashes, and it is the ONLY thing that
++/// tells the next run which shaders to precompile.
++///
++/// Measured, and the reason this exists: a run that reached frame 6,098 compiled
++/// 602 pipelines and never saved one of them, because `save(false)` is only
++/// called from the compile worker's loop and from `drained()`, and the worker
++/// was inside a multi-second compile for the whole final 150 s. The process then
++/// died on a null write and `end()` never ran either, so `save(true)` never
++/// happened. The next run compiled the same 602 again, hit the title's own
++/// watchdog on the resulting 6,649 ms frame, and died the same way. Every run
++/// repeated the previous run's work and no run could ever get ahead of it.
++fn start_recipe_saver(root: std::path::PathBuf) {
++    static STARTED: std::sync::Once = std::sync::Once::new();
++    STARTED.call_once(|| {
++        let interval = recipe_save_every();
++        if interval.is_zero() {
++            return;
++        }
++        let worker = std::thread::Builder::new()
++            .name("victory-pipeline-recipes".into())
++            .spawn(move || {
++                let recipe_dir = root.join(RECIPE_DIR);
++                let mut last_order = u64::MAX;
++                loop {
++                    std::thread::sleep(interval);
++                    // Cheap guard: only rewrite when the ranking could have
++                    // changed. `rank` truncates at EARLY_MAX, so the catalog's
++                    // own length is a good enough proxy for "nothing new".
++                    let order = catalog().lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
++                    if order == last_order {
++                        continue;
++                    }
++                    last_order = order;
++                    if precompile::tracking() && !precompile::writer(&root) {
++                        // Another process owns publication; try again next tick.
++                        last_order = u64::MAX;
++                        continue;
++                    }
++                    if let Err(error) = save_warm_entries(&recipe_dir) {
++                        tracing::warn!(%error, "pipeline recipes could not be saved");
++                        last_order = u64::MAX;
++                    }
++                }
++            });
++        if let Err(error) = worker {
++            tracing::warn!(%error, "pipeline recipe saver unavailable");
++        }
++    });
++}
++
++/// `VICTORY_PIPELINE_RECIPE_SAVE_MS`, default 2000, clamped to 200..60000.
++/// Zero turns the background saver off, restoring the old behaviour where a
++/// recipe only survives a clean exit.
++fn recipe_save_every() -> std::time::Duration {
++    static EVERY: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
++    *EVERY.get_or_init(|| recipe_every_from(std::env::var("VICTORY_PIPELINE_RECIPE_SAVE_MS").ok().as_deref()))
++}
++
++/// The parse behind `recipe_save_every`, without the environment, so the
++/// clamping rule can be tested.
++fn recipe_every_from(value: Option<&str>) -> std::time::Duration {
++    let ms = value
++        .and_then(|v| v.trim().parse::<u64>().ok())
++        .unwrap_or(2000);
++    if ms == 0 {
++        return std::time::Duration::ZERO;
++    }
++    std::time::Duration::from_millis(ms.clamp(200, 60_000))
++}
++
+ fn save_warm(cache: &Path) -> io::Result<()> {
++    save_warm_entries(&cache.join(RECIPE_DIR))
++}
++
++/// Writes the recipe list and any recipe not yet stored, into `dir` directly.
++/// Split out of `save_warm` so the background saver can pass the recipe folder
++/// it already resolved, without re-joining `RECIPE_DIR` on every tick.
++fn save_warm_entries(dir: &Path) -> io::Result<()> {
+     let entries: Vec<_> = catalog()
+         .lock()
+         .unwrap_or_else(|e| e.into_inner())
+@@ -1097,7 +1183,7 @@ fn save_warm(cache: &Path) -> io::Result<()> {
+     if entries.is_empty() {
+         return Ok(());
+     }
+-    save_entries(&cache.join(RECIPE_DIR), entries)
++    save_entries(dir, entries)
+ }
+ 
+ fn save_entries(dir: &Path, entries: Vec<Arc<WarmEntry>>) -> io::Result<()> {
+@@ -1108,7 +1194,15 @@ fn save_entries(dir: &Path, entries: Vec<Arc<WarmEntry>>) -> io::Result<()> {
+         Err(e) if e.kind() == io::ErrorKind::InvalidData => Vec::new(),
+         result => result?,
+     };
+-    // An entry unseen this run remains available behind every observed one.
++    // An entry unseen this run stays in the file with a count of 0, so that it
++    // ranks behind every observed one (see `rank`). It must still be REPLAYED:
++    // the loop below used to `break` at the first zero count, which turned
++    // "rank last" into "never replay again". Every run that did not reach some
++    // part of the world - which was every run, while the intro still aborted -
++    // permanently demoted that part's recipes, and the next run recompiled them
++    // one pipeline at a time inside the frame (measured: 1,176 `first bind`
++    // compilations and 1,208 ms of compilation in a 4.5 minute run). Zero is a
++    // RANK, not a tombstone: `save_entries` writes 0 for exactly this reason.
+     let mut rows: HashMap<_, _> = prior.into_iter().map(|(key, _)| (key, 0)).collect();
+     let mut shaders = HashSet::new();
+     for entry in entries {
+@@ -1219,6 +1313,20 @@ mod tests {
+         }
+     }
+ 
++    /// The interval decides whether recipes survive a run that dies instead of
++    /// exiting. Absent means 2 s; 0 means off; out-of-range values clamp rather
++    /// than being honoured, so a typo cannot make the saver hammer the disk.
++    #[test]
++    fn the_recipe_save_interval_is_two_seconds_by_default() {
++        assert_eq!(super::recipe_every_from(None).as_millis(), 2_000);
++        assert_eq!(super::recipe_every_from(Some("0")).as_millis(), 0);
++        assert_eq!(super::recipe_every_from(Some("150")).as_millis(), 200);
++        assert_eq!(super::recipe_every_from(Some("999999")).as_millis(), 60_000);
++        assert_eq!(super::recipe_every_from(Some("5000")).as_millis(), 5_000);
++        assert_eq!(super::recipe_every_from(Some("not a number")).as_millis(), 2_000);
++        assert_eq!(super::recipe_every_from(Some(" 700 ")).as_millis(), 700);
++    }
++
+     #[test]
+     fn warm_save_replays_the_last_runs_frequent_inputs_first() {
+         let folder = tempfile::tempdir().unwrap();
