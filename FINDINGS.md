@@ -986,3 +986,38 @@ The lesson, recorded because it cost several rounds: **do not chase the fault
 address.** The fault address is where the title chose to complain. The producer
 is elsewhere, and the only reliable way to find it is to make the layer speak
 where it currently stays silent.
+
+## Why a pagefile with a 32 GB maximum still says "the paging file is too small"
+
+Both pagefiles on this host are configured `initial 16 MB`:
+
+```
+c:\pagefile.sys  initial 16 MB  max 4096 MB    allocated 4095 MB
+d:\pagefile.sys  initial 16 MB  max 32768 MB   allocated 25887 MB
+```
+
+`Win32_PageFileSetting` reports the configuration, `Win32_PageFileUsage` reports
+what the system has actually grown to. The gap between them is the whole
+problem: the pagefile grows on demand, and a growth step can fail when the
+demand arrives as one large request rather than as a slow climb.
+
+That is the shape of this failure exactly. The system commit limit was 53,746 MB
+with 43,301 MB charged, leaving 10,445 MB — plenty in principle. But the layer
+asked for **64 MiB in a single `CreateFileMappingW` with `SEC_COMMIT`**, the
+file could not grow by that step, and the call returned `os error 1455`
+("The paging file is too small for this operation to complete"). The message
+names the pagefile; the cause is the request's granularity.
+
+Two consequences worth keeping:
+
+1. **A commit total is not a commit budget.** `10,445 MB free` was true and
+   useless. What matters is whether the next single allocation fits.
+2. **Smaller requests are the fix, not a bigger pagefile.** Serving the pool in
+   1 MiB pieces instead of 64 MiB pieces needs no administrator rights and no
+   reboot. Raising `initial` would help too, but this session is not elevated,
+   so that is the user's call and not something the layer can rely on.
+
+The `initial 16 MB` on `E:` is also worth knowing about: `e:\pagefile.sys` is
+configured for up to 128 GB on the 33 MB/s USB drive and does not exist on disk.
+It is dormant, but if it ever activates it would be catastrophic for this
+workload. Leave it alone deliberately rather than by accident.
