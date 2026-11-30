@@ -322,6 +322,39 @@ streaming rate therefore also looks like a slower leak.** The distinguishing
 test is a run left idle on the account picker, where nothing streams: if
 private bytes still climb there, it is a leak.
 
+That test has not been run yet — the card was held by another process for the
+whole of this pass, and the launcher's card gate refuses below 6,600 MB free
+(for good reason: a smaller DXGI budget is itself the crash).
+
+### Watching the two figures side by side
+
+`watch-memory.ps1` samples the engine process and the machine every few seconds
+and writes a CSV, then prints a verdict. It exists because the crash is a
+**commit** failure (`memory allocation of N bytes failed`, `0xc0000409`) while
+every counter in the layer's log reports **private bytes**, and those are not
+the same number. Reading one and reasoning about the other is how a wrong
+conclusion gets made, and it already happened once in this file.
+
+```
+pwsh -File D:\kelvaroq\watch-memory.ps1 -Seconds 900
+```
+
+It records `engine_priv_mb`, `engine_ws_mb`, `engine_commit_mb`
+(`Win32_Process.PageFileUsage`), the host's commit limit and free commit, and
+the machine-wide used commit. The verdict separates three cases that otherwise
+look identical from a log:
+
+- private growing while commit is flat → the wall is address space, and the
+  layer's `copystat` counters are the instrument to trust;
+- commit tracking private → the wall is commit, and the OS figure is the
+  instrument;
+- host commit falling while the engine holds steady → something outside the
+  engine took the machine, and no layer change should be blamed until the run
+  is repeated with nothing else open.
+
+It never starts, stops or reconfigures the engine, so it is safe to leave
+running beside a launch.
+
 ### The knobs that bound it
 
 - `VICTORY_TEXTURE_BUDGET_MB` caps the indexed upload budget directly
