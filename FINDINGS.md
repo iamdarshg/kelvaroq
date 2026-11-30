@@ -463,6 +463,47 @@ queue was not over its own budget, it was over the machine's, and no
 layer-side MB figure can see that. The gate has to ask the OS at the moment of
 the copy.
 
+### The second reason the commit gate matters: it arms reclamation
+
+The commit gate is not only a refusal. Following `room()` through the one caller
+that matters shows it is also the only thing that can start reclamation on a
+machine whose **card** is fine:
+
+```
+draw.rs:2397   if !room {                       // room() is now card AND commit
+draw.rs:2401       refused += 1;
+draw.rs:2502   resource::uploads_waiting(refused, 1);   // PRESSURE.fetch_max(1)
+resource.rs:1774   if frames == 0 || PRESSURE == 0 { return }   // now passes
+resource.rs:1785   if needed <= 1 { room() }    // false, the reason we are here
+resource.rs:1791   if has_room() { return }     // not taken
+resource.rs:1797   cold.reclaim(...)            // runs
+```
+
+Before the change, `room()` was the card test alone, so `PRESSURE` could only be
+set by card pressure. On this machine the card has 5–7 GB free while the host
+runs out of commit, so `refused` stayed 0, `PRESSURE` stayed 0, and
+`reclaim_for_uploads` returned at its first line forever — the age knob
+(`VICTORY_TEXTURE_EVICT_FRAMES`) could not take effect at all, whatever it was
+set to. That is the mechanism behind the "setting it to 120 changed nothing"
+observation, and it is why both changes belong together rather than as two
+independent tunings.
+
+The measured trace that documents *what the counters mean* — because one of them
+is easy to misread, and I misread it once:
+
+```
+... 1019 waiting for their memory ... cold_evictions=0 uploads_waiting_for_vram=0
+```
+
+`waiting for their memory` is `draw::HEAP_TEXTURES_AWAY`, the slots the pass
+skipped because their **title** memory is not mapped. It is not card pressure
+and not host pressure. The pressure figures are the ones on the same line after
+it: `uploads_waiting_for_vram` (`descriptor::uploads_waiting_for_room`) and
+`uploads_waited_for_vram` (`resource::WAITING_UPLOADS`). Reading the first as
+"something is waiting, so reclaim should have fired" is wrong, and with
+`uploads_waiting_for_vram=0` in that run the correct behaviour was for reclaim
+to do nothing.
+
 ### The day the patch was built and never applied
 
 `VICTORY_IMAGE_PATCH` was implemented, tested, committed and installed, and then
