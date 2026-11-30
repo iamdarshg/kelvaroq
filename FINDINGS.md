@@ -384,6 +384,16 @@ running beside a launch.
 - `VICTORY_LAZY_TEXTURES=0` must stay off. It is the eager-copy regression
   switch: it took host textures from 1,605 alive / 1,095 MB to 8,011 alive /
   6,530 MB and produced 79 `no card copy` refusals per run.
+- `VICTORY_WINDOW_KB=64` cuts the mirror grid for memory outside any buffer
+  object (the title's own allocator — interface vertices, streamed decoration)
+  from the 4 MiB default. Measured on one run: the `windows outside buffers`
+  line went 3,440 MB (10,973 windows) → 2,308 MB (10,962 windows), **about
+  1.1 GB returned**. Asks without a length keep the 4 MiB grid whatever is set,
+  so root views and mesh streams are unaffected. Honest caveat, taken from the
+  source's own doc: the same title memory asked for with *different* ranges can
+  end up in more than one window on a finer grid, so the direction is not
+  guaranteed by construction — it was measured, not proven. Values are powers
+  of two from 64 to 4096 KiB.
 
 ### The two host gates in the launcher
 
