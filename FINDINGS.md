@@ -925,3 +925,64 @@ away — 131 lines is not a run.
 
 Zero means the run never rendered. Check it before drawing any conclusion from a
 log, because every other number in a startup death is noise.
+
+## A refusal that discards the whole mapping
+
+The layer's page allocator served a pool mapping in 64 MiB slabs and treated
+the mapping as all or nothing: one slab the host would not commit and the whole
+request returned zero pages. The title is then given null for the entire range,
+stores a sentinel, and a reader that tests only for zero dereferences
+`0xffffffffffffffff`.
+
+Measured case, from the boundary warning added for exactly this
+(`XMemMapPhysicalPages refused: the title is given null and will carry a
+sentinel address=0xe1c800000 pages=99776`):
+
+```
+Victory: Windows commit limit reached while committing 67108864 bytes of physical pages:
+  The paging file is too small for this operation to complete. (os error 1455).
+System commit: 54753 MiB of 54780 MiB in use.
+```
+
+99,776 pages is 389.8 MB, asked for as seven 64 MiB slabs. `System commit` left
+27 MB free. Every slab was refused, so the mapping failed, so the title carried
+a sentinel for all 389.8 MB — although **1 MiB pieces would all have fitted**.
+
+The fix offers each slab largest first and halves it down to 1 MiB before
+giving up: seven attempts for 64 MiB, one attempt for a slab already at the
+floor. The same pages served in finer pieces are the same pages; only the
+batching differs. The fallback logs the wanted and given page counts and the
+commit free at the time, because the figure that matters is how much room was
+actually left.
+
+This is worth separating from the crash it was found next to. The commit wall
+is a *real* resource limit and the allocator was making it worse than it had to
+be. It is not the same thing as the intro abort.
+
+## Bypassing a reporter moves the fault, it does not remove it
+
+Three byte patches bypass the title's own abort reporters:
+
+| rva | what it bypasses |
+|---|---|
+| `0x23cf670` | the GPU locator signature check |
+| `0x2215bdc` | one branch into the watchdog reporter |
+| `0x2215c35` | the reporter's null store itself |
+
+All three are confirmed applied in the log:
+
+```
+image patch applied rva=0x23cf670 was="7511" now="eb1c"
+image patch applied rva=0x2215bdc was="732e" now="9090"
+image patch applied rva=0x2215c35 was="c704250000000000000000cc" now="909090909090909090909090"
+```
+
+The run that carried all three then died at **`0x1e6c29f` with `0x80000003`** —
+an address that had never been a fault site before. So the reporters were
+symptoms, and silencing them relocates the death to the next place the title
+notices something is wrong.
+
+The lesson, recorded because it cost several rounds: **do not chase the fault
+address.** The fault address is where the title chose to complain. The producer
+is elsewhere, and the only reliable way to find it is to make the layer speak
+where it currently stays silent.
