@@ -734,3 +734,85 @@ unelevated process can change. It is recorded here so the next person to see
 `0xc0000409` next to a burst of `mapping physical pages failed` does not spend a
 day looking for a leak: check the pagefile's *initial* size, not only its
 maximum.
+
+## Three patches, three new fault sites: the readers were never the owner
+
+This is the most important negative result in this document, because it is the
+one that would have wasted the most effort.
+
+The fault shape repeats exactly. Each of these is a `test` that rejects zero,
+followed by a dereference:
+
+```
+0x023cf670  7511           jne   0x23cf683        (GPU Loc Sig check)
+0x02215c35  c70425...      mov   [0], 0           (frame-time watchdog)
+0x052ec9f1  4885c0 742b    test rax,rax / je       ... 0f b7 48 08   <- read -1
+0x0008f919  4885c0 743f    test rax,rax / je       ... 0f b7 50 18   <- read -1
+```
+
+Bypassing the first two moved the death rather than ending it, and the runs
+that followed produced **three different faulting RVAs in three runs**:
+
+```
+20261130-162416  0x4e335b4, 0x52ecfeb, 0x8f92a
+20261130-111616  0x52ec9f5
+20261130-110213  0x1d75ac, 0x51d096d, 0x52ec9f5
+20261130-104440  0x2215c35
+20261130-101403  0x2215c35
+```
+
+All of them read `0xffffffffffffffff`. So this is not one bad pointer: it is
+**one bad value reaching many readers**, each of which checks for null and none
+of which checks for "no".
+
+### The patch-shape lesson
+
+The tempting fix is the one I kept reaching for — NOP the dereference, or
+redirect the branch, at each new site. That is a consumer patch, and the
+evidence says so: when fixing a reader produces a *new* reader at the same
+shape, the reader was never the owner. The owner is whatever leaves the title's
+field holding all-ones.
+
+It is worth being precise about why the reader patch cannot work. These are not
+error paths. `0x0008f92a` runs on the hot path, thousands of times a frame; the
+value it reads is meant to be a live object. Skipping the read leaves the
+destination register holding whatever the previous instruction left there, and
+hands a garbage count to the next consumer. A patch like that converts a
+located fault into an unlocated one.
+
+### What the owner evidence points at
+
+Two concrete refusal sites in the layer, both of which leave the title without
+an object it asked for:
+
+```
+WARN victory_gpu::pipeline::host: host mesh pipeline refused with the launch
+  stage: made without error=The parameter is incorrect. (0x80070057)
+  shaders=[mesh f5e50eb2108c425b, pixel ce3f0432a08f1d35]
+
+WARN victory_gpu::device: a pipeline creation method that is not implemented:
+  the title goes without this pipeline slot="0x1c8" calls=8
+```
+
+`0x1c8` is a stub returning `E_NOTIMPL` (`crates/victory-gpu/src/device.rs`), and
+it fires 16 times a run. The mesh refusal is a genuine `CreateGraphicsPipelineState`
+rejection. Either could be the producer of the value that later reads back as
+all-ones — a title that stores a sentinel when creation fails is ordinary C.
+
+### The instrument that settles it, and was sitting unused
+
+`crates/victory-gpu/src/host.rs:6428` already can name the exact invalid field:
+
+```rust
+pub(crate) fn log_messages(&self) -> Option<String>   // first ERROR severity message
+```
+
+and `fail()` at `host.rs:533` uses it, appending `; debug layer: {first}`. But it
+only has anything to report when the D3D12 debug layer is on, which in a
+diagnostics build means `VICTORY_D3D12_DEBUG=1` (`host.rs:578`, `host.rs:581-582`).
+**Every run so far has been without it**, so `0x80070057` has been reported with
+no explanation attached, repeatedly, across dozens of attempts.
+
+That is the next thing to run, and it needs no code change: one launch with
+`VICTORY_D3D12_DEBUG=1` should turn "the parameter is incorrect" into the name
+of the parameter.
