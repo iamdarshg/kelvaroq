@@ -1,0 +1,52 @@
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index d630722..cb6428b 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -19,6 +19,7 @@ use crate::host::host;
+ 
+ /// A stream's graphics state, owned (the title's stream lives only for the
+ /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
++#[derive(Clone)]
+ pub(crate) struct GraphicsState {
+     blend: D3D12_BLEND_DESC,
+     sample_mask: u32,
+@@ -969,6 +970,39 @@ impl HostPipeline {
+         let Some(g) = g else {
+             return refuse("graphics state not kept (plain description)", shaders);
+         };
++        // No pipeline the host builds may ask for something the host cannot
++        // build, and this is the one place every graphics pipeline passes
++        // through: the stream path (which already did this), the plain
++        // description path, the mesh path, and the offline precompile path.
++        //
++        // Doing it only on the stream path left the mesh path uncovered, and a
++        // mesh pipeline was then refused in every run:
++        //
++        //   host mesh pipeline refused ... [mesh f5e50eb2108c425b,
++        //   pixel ce3f0432a08f1d35] RTFormats: [41, 28, 62], NumRenderTargets: 3
++        //   RenderTarget[2].BlendEnable: BOOL(1)
++        //
++        // Format 62 is R8_UINT. The D3D12 debug layer names it:
++        //
++        //   The render target format at slot 2 is format (R8_UINT). This format
++        //   does not support blending. ... Pixel Shader output 'SV_Target2' has
++        //   type that is NOT float, while the corresponding Output Merger
++        //   RenderTarget slot [2] has blending enabled.
++        //
++        // The title, refused a pipeline, goes without it, drops the draw that
++        // needed it, and is left holding a sentinel that reads back as
++        // 0xffffffffffffffff at several later sites — which is what was being
++        // chased, one dereference at a time, with no success.
++        let mut fixed = g.clone();
++        if fixed.integer_targets_do_not_blend() {
++            static SAID: std::sync::Once = std::sync::Once::new();
++            SAID.call_once(|| {
++                tracing::info!(
++                    "a pipeline of the title's blends into a render target of integers: blending is off for that target on the host (said once)"
++                );
++            });
++        }
++        let g = &fixed;
+         let depth_bounds = if g.depth_bounds {
+             if host.depth_bounds() {
+                 true
