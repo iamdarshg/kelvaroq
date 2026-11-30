@@ -1,0 +1,167 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 236cba1..0fd3cf9 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -127,7 +127,7 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
+ /// asked for physical RAM before this and never consulted commitment, so on a
+ /// machine whose commit was nearly spent it saw plenty of memory right up to
+ /// the allocation that failed.
+-pub(crate) fn available_commit() -> Option<u64> {
++pub fn available_commit() -> Option<u64> {
+     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+     // SAFETY: plain data the call fills in.
+     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index da596eb..eefe308 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -75,7 +75,7 @@ mod texture;
+ mod watch;
+ 
+ #[cfg(windows)]
+-pub use host::on_failure;
++pub use host::{available_commit, on_failure};
+ #[cfg(windows)]
+ pub use inplace::{PoolCommit, title_memory_freeing, title_memory_section, title_memory_section_closed, title_memory_view, uma_pool};
+ #[cfg(windows)]
+@@ -84,3 +84,6 @@ pub use watch::{
+     title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_remapping_in, title_memory_written,
+     writing as kernel_will_write,
+ };
++
++#[cfg(test)]
++mod host_verify_tests;
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index 278965b..044708f 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -360,6 +360,26 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
+ 
+ const PAGE: usize = 64 << 10;
+ 
++/// The smallest piece a pool slab may be served in when the host will not
++/// commit the 64 MiB slab whole: 1 MiB. Below this the mapping is failed
++/// and the title is told so, rather than being given a fragment it did not
++/// ask the size of.
++const MIN_SLAB_PAGES: usize = MIB / PAGE;
++
++/// The sizes to try for one slab, largest first: `want`, then halves of it
++/// down to `MIN_SLAB_PAGES`. Halving rather than stepping down by a fixed
++/// amount keeps the number of attempts at seven for a 64 MiB slab (64, 32,
++/// 16, 8, 4, 2, 1 MiB), so a host that is genuinely out of commit is not
++/// asked a hundred times per slab.
++fn slab_attempts(want: usize) -> impl Iterator<Item = usize> {
++    let mut next = Some(want);
++    std::iter::from_fn(move || {
++        let now = next?;
++        next = if now >= MIN_SLAB_PAGES * 2 { Some(now / 2) } else { None };
++        Some(now)
++    })
++}
++
+ mod lazy;
+ 
+ pub(crate) use lazy::prepare as prepare_cpu_pages;
+@@ -540,7 +560,9 @@ fn physical_section(bytes: usize, committed: bool) -> Option<HANDLE> {
+     (!handle.is_null()).then_some(handle)
+ }
+ 
+-/// `count` is in and out (pages wanted, pages given); all or nothing here.
++/// `count` is in and out (pages wanted, pages given). A pool mapping is
++/// served in 64 MiB slabs; a slab the host will not commit whole is served
++/// in smaller pieces down to `MIN_SLAB_PAGES`, then the mapping fails.
+ pub extern "system" fn XMemAllocatePhysicalPages(
+     flags: u64,
+     count: *mut usize,
+@@ -561,21 +583,42 @@ fn allocate_physical(flags: u64, count: *mut usize, pages: *mut usize, pool: boo
+     let slab = if pool { 64 * MIB / PAGE } else { n };
+     let mut sections = Vec::new();
+     let mut charged = 0;
+-    for first in (0..n).step_by(slab) {
+-        let count_pages = slab.min(n - first);
+-        let bytes = count_pages * PAGE;
+-        let mut charge = if pool && !on_wine() { victory_gpu::PoolCommit::reserve(bytes as u64) } else { None };
+-        let mut committed = on_wine() || charge.is_some();
+-        let handle = physical_section(bytes, committed).or_else(|| {
+-            drop(charge.take()?);
+-            committed = false;
+-            physical_section(bytes, false)
+-        });
+-        let Some(handle) = handle else {
+-            tracing::warn!(n, error = %std::io::Error::last_os_error(), "XMemAllocatePhysicalPages failed");
++    let mut first = 0;
++    while first < n {
++        let want = slab.min(n - first);
++        // A slab the host will not take at its full size is tried again
++        // smaller, instead of failing the whole mapping. What the host
++        // will commit is a moving figure: a run with 27 MB free against a
++        // 64 MiB slab got no pages at all, the title carried a sentinel
++        // for the whole range, and a reader testing only for zero
++        // dereferenced it. The same pages served in finer pieces are the
++        // same pages; only the batching differs.
++        let mut made = None;
++        for count_pages in slab_attempts(want) {
++            let bytes = count_pages * PAGE;
++            let mut charge = if pool && !on_wine() { victory_gpu::PoolCommit::reserve(bytes as u64) } else { None };
++            let mut committed = on_wine() || charge.is_some();
++            let taken = physical_section(bytes, committed).or_else(|| {
++                drop(charge.take()?);
++                committed = false;
++                physical_section(bytes, false)
++            });
++            if let Some(handle) = taken {
++                made = Some((handle, count_pages, committed, charge));
++                break;
++            }
++        }
++        let Some((handle, count_pages, committed, charge)) = made else {
++            tracing::warn!(n, first, error = %std::io::Error::last_os_error(), "XMemAllocatePhysicalPages failed");
+             unsafe { count.write(0) };
+             return 0;
+         };
++        let bytes = count_pages * PAGE;
++        if count_pages < want {
++            let left = victory_gpu::available_commit().map_or(0, |b| b >> 20);
++            tracing::info!(n, first, want_pages = want, given_pages = count_pages, commit_free_mb = left,
++                "allocating physical pages in smaller pieces: the host would not take the full slab");
++        }
+         victory_gpu::title_memory_section(handle as usize, bytes as u64, committed);
+         if let Some(charge) = charge { charge.attach(handle as usize); }
+         let section = Arc::new(Section::new(handle, count_pages, persistent_views(), pool && committed));
+@@ -584,6 +627,7 @@ fn allocate_physical(flags: u64, count: *mut usize, pages: *mut usize, pool: boo
+         if lazy::enabled() { section.pool_view(); }
+         sections.push((count_pages, section));
+         if committed { charged += bytes; }
++        first += count_pages;
+     }
+     if pool {
+         tracing::info!(requested_bytes = size, committed_bytes = charged, slabs = sections.len(),
+@@ -2044,4 +2088,28 @@ mod tests {
+         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
+         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+     }
++
++    /// A 64 MiB slab is offered in seven sizes, largest first, and never
++    /// below 1 MiB. Measured case: the host had 27 MB of commit free, the
++    /// 64 MiB slab was refused, every smaller piece fitted, and the title
++    /// got pages instead of a sentinel.
++    #[test]
++    fn a_slab_is_offered_largest_first_down_to_one_mib() {
++        let slab = 64 * MIB / PAGE;
++        let seen: Vec<usize> = slab_attempts(slab).collect();
++        assert_eq!(seen.len(), 7, "64 MiB halves seven times to 1 MiB");
++        assert_eq!(seen[0], slab, "the wanted size is tried first");
++        assert_eq!(*seen.last().unwrap(), MIN_SLAB_PAGES, "the floor is 1 MiB");
++        assert!(seen.windows(2).all(|w| w[0] == w[1] * 2), "each attempt halves: {seen:?}");
++        let bytes: Vec<usize> = seen.iter().map(|p| p * PAGE >> 20).collect();
++        assert_eq!(bytes, vec![64, 32, 16, 8, 4, 2, 1], "in MiB");
++    }
++
++    /// A slab already at or below the floor gets exactly one attempt, so a
++    /// small mapping is not retried.
++    #[test]
++    fn a_slab_at_the_floor_is_offered_once() {
++        assert_eq!(slab_attempts(MIN_SLAB_PAGES).collect::<Vec<_>>(), vec![MIN_SLAB_PAGES]);
++        assert_eq!(slab_attempts(1).collect::<Vec<_>>(), vec![1]);
++    }
+ }
