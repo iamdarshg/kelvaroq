@@ -1,0 +1,34 @@
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index 4efb40c..8393fe4 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -837,10 +837,27 @@ pub extern "system" fn XMemMapPhysicalPages(
+     // maps what stays of them again, and a mapped view is a reservation
+     // until it is committed. A read of title memory in place must not fall
+     // into that gap (`victory_gpu::title_memory_remapping`).
+-    let _changing = victory_gpu::title_memory_remapping_in(|| {
++    let mapped = victory_gpu::title_memory_remapping_in(|| {
+         remapping_extent(&physical, address as usize, n.checked_mul(PAGE)?)
+     });
+-    map_pages_locked(&mut physical, address, n, pages)
++    let result = map_pages_locked(&mut physical, address, n, pages);
++    // A null here is the whole reason several later faults exist, so it is
++    // worth one line at the boundary rather than only the cause underneath.
++    //
++    // This function returns null on a failed commit too, and the caller is a
++    // title that does not distinguish "no memory" from "no such page": it
++    // stores a sentinel and carries on. Three separate fault sites were
++    // chased afterwards, each a `test rax, rax` followed by a dereference of
++    // 0xffffffffffffffff, and every patch to a reader produced a new reader.
++    // The refusal that produces the sentinel was silent.
++    if result.is_null() && !address.is_null() && !pages.is_null() {
++        tracing::warn!(
++            address = format_args!("{:#x}", address as usize),
++            pages = n,
++            "XMemMapPhysicalPages refused: the title is given null and will carry a sentinel"
++        );
++    }
++    result
+ }
+ 
+ /// The caller holds both the physical page table and the remapping guard.
