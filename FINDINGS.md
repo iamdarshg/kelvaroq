@@ -835,14 +835,18 @@ Close other applications or increase the Windows paging file size, then retry.
 
 So the chain is closed end to end:
 
-1. The title asks for **99,776 pages (6.4 GB) in one `XMemMapPhysicalPages`
-   call**, at `0xe1c800000` — the UMA pool's base, which is the same address an
-   earlier run reported as `victory_gpu::queue: a page mapping failed
-   pool=0xe1c800000`.
-2. `VirtualAlloc(MEM_COMMIT)` on that range is charged against the Windows
-   commit limit **all at once**, not as pages are touched.
-3. The limit is 53,748 MB with 36,194 MB already committed by other processes,
-   so a 6.4 GB charge fails with `ERROR_COMMITMENT_LIMIT`.
+1. The title asks for **99,776 pages in one `XMemMapPhysicalPages` call** at
+   `0xe1c800000` — the UMA pool's base, the same address an earlier run
+   reported as `victory_gpu::queue: a page mapping failed pool=0xe1c800000`.
+   That is 99,776 x 4,096 = **389.8 MB, not 6.4 GB**: an earlier revision of
+   this document said 6.4 GB and was wrong by a factor of 16.
+2. The mapping is already split into 64 MiB pool slabs
+   (`crates/victory-hle/src/modules/xmem.rs:561`, `let slab = if pool { 64 * MIB
+   / PAGE } else { n };`), so the charge that failed was **one 64 MiB slab**
+   (`committing 67108864 bytes`), not the whole range.
+3. The failure came at the very end: `System commit: 54753 MiB of 54780 MiB in
+   use` leaves **27 MB**. A 64 MiB slab cannot fit in 27 MB, so
+   `ERROR_COMMITMENT_LIMIT`.
 4. `XMemMapPhysicalPages` returns null; the title stores a sentinel.
 5. Readers that test for zero dereference `0xffffffffffffffff`.
 
