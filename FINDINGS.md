@@ -423,3 +423,35 @@ patch is visible before the run rather than after it.
 ```
 $env:VICTORY_IMAGE_PATCH = '0x23cf670:7511:eb1c'
 ```
+### A loop that retrying cannot escape
+
+The recipe list is what tells a run which pipelines to precompile. It was
+written from two places: the compile worker's loop and `drained()`, both gated to
+one save every 20 s, and on a clean exit.
+
+A run that reached frame 6,098 compiled 602 pipelines and saved none of them. The
+compile worker was inside a multi-second compile for the whole final 150 s, so
+neither periodic call fired; the process then died on a null write, so the
+clean-exit save never ran either.
+
+That makes the failure self-sustaining, which is the part worth remembering:
+
+1. No recipes saved, so the next run compiles the same 602 pipelines again.
+2. Those compiles produce a 6,649 ms frame.
+3. The title's own watchdog times out on that frame and aborts the process.
+4. An abort is not a clean exit, so step 1 repeats.
+
+Measured across the run: `pipeline warm-up recipes queued restored=2177`, then
+602 `first bind` compilations, `order.txt` unchanged at 2,177 lines, last save
+150 s before the fault, and the crash inside a reporter reached from a timeout
+comparison.
+
+The fix separates two things that were sharing one interval because they were
+written in the same function. Publishing the compiled library is hundreds of
+megabytes and deserves the 20 s gate. The recipe list is a few hundred kilobytes
+of hashes and now has its own background writer at
+`VICTORY_PIPELINE_RECIPE_SAVE_MS` (default 2000).
+
+The general lesson: when a run cannot get far enough to save the state that would
+make it fast, progress is not slow, it is impossible, and every retry is a
+reproduction of the same experiment.
