@@ -569,6 +569,50 @@ repeated retries could not: with the reporter out of the way, does the title get
 past the intro prestream, or does something else stop it next? A run that
 survives that point proves the reporter was the blocker. It does not prove the
 stalls are gone, and it must not be reported as though it did.
+
+**It was measured, and it is not enough on its own.** With `0x2215bdc` NOPped
+the next launch still died at `0x2215c35`, because the reporter has three ways in
+and two of them combine: `0x2215bdc jae 0x2215c0c` is the timeout branch, but
+`0x2215c16` (the call site) is *also* reached from `0x2215c78 jmp`, and both arms
+of the handler load at `0x2215c2e` fall through to the same null store. There is
+exactly one store and every path passes through it:
+
+```
+0x2215c27  48 8b 05 ...   mov rax, [rip+0x4fa071a]   the abort handler
+0x2215c2e  48 85 c0      test rax, rax
+0x2215c31  74 02         je 0x2215c35                 (it already ran, if non-null)
+0x2215c33  ff d0         call rax
+0x2215c35  c7 04 25 ...  mov dword [0], 0            <- the crash
+0x2215c40  cc            int3
+0x2215c41  4c 89 f8      mov rax, r15                 <- normal continuation
+```
+
+So the convergent patch is the store, not the branch: `0x2215c35`, 12 bytes
+(`c704250000000000000000cc`) to 12 NOPs. Length is preserved, execution lands on
+the continuation at `0x2215c41`, and every entry into the reporter is covered by
+one change.
+
+With both in place, the death moved: the run no longer ends at the watchdog but
+at a different fault, a `-1` sentinel dereference at `0x52ec9f5`. That is the
+useful part of the result — the reporter was one blocker of at least two, and
+removing it exposed the next one rather than ending the run.
+
+### A pool counter is occupancy, not progress — I misread it as a stall
+
+Fourteen crash contexts across a full day all report `BUILDING` between 7,319 and
+7,444 of 22,500 and `INSTANCE_LIST` between 18,400 and 18,620 of 45,000. Read as
+progress counters that looks like the world build is pinned and cannot advance.
+
+It is not. The run that reached frame 10,193 over 7m 38s — nearly twice as far as
+the others — reports `BUILDING 7398/22500`, the same figure. Those numbers are
+**pool occupancy**: how many objects are alive in each pool at that camera
+position, and the same camera position therefore gives the same number however
+long the title has been running. The checkpoint is fixed *content*, which this
+file already established, and the pool figures are a second sighting of the same
+fact rather than evidence of a stall.
+
+What is genuinely fixed across all fourteen is the location: `Game Time: (3:0)`,
+camera `<1846.999878, 147.269882, 5.390000>`, `Current SRL State: Prestream`.
 ### A loop that retrying cannot escape
 
 The recipe list is what tells a run which pipelines to precompile. It was
