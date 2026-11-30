@@ -279,11 +279,23 @@ Two things follow. First, the process holds **29 GB of address space for 9.6 GB
 resident**, and the private-byte figure sits between them — it is commitment,
 not residency, that runs out. Second, the single largest reserved kind is
 **views of the title's pages at 11,928 MB**, four times the 2,971 MB the UMA
-pool reports as committed. The pool's sections are `SEC_COMMIT`
-(`crates/victory-gpu/src/inplace.rs:889` and `:973`), and a committed section
-charges the pagefile for its whole size at creation, not only for the pages
-that are touched. That is the 4× — and it means
-`VICTORY_UMA_POOL_COMMIT_MB` under-reports what the pool really costs.
+pool reports as committed.
+
+**The obvious reading of that 4× is wrong, and it is worth recording why.**
+`xmem`'s `physical_section` makes a section `SEC_COMMIT` only when
+`PoolCommit::reserve` succeeds within `VICTORY_UMA_POOL_COMMIT_MB`; otherwise it
+retries the same section as `SEC_RESERVE` (`crates/victory-hle/src/modules/xmem.rs`,
+`allocate_physical`, `let mut committed = on_wine() || charge.is_some();` then the
+`.or_else(|| { drop(charge.take()?); committed = false; physical_section(bytes, false) })`
+fallback). The 6.5 GB request that committed 2.18 GB is the case where the cap
+bit: the rest is **reserved address space, not pagefile charge**. So the 11,928 MB
+is mostly reservation, and `memory map`'s two columns say so — 11,928 reserved
+against 1,631 resident.
+
+The practical consequence is the useful part: `VICTORY_UMA_POOL_COMMIT_MB` is a
+real cap on committed section bytes, it is honoured per slab, and lowering it is
+what moved `pool_charge_mib` from 6143 to 2971. What it does *not* do is shrink
+the address space the pool reserves; that stays at the requested size.
 
 `memory map` costs 2,291 ms for 107,378 regions, which is why it is one line
 every 30 s and off with `VICTORY_MEMORY_MAP=0`.
