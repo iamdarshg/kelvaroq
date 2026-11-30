@@ -645,3 +645,92 @@ of hashes and now has its own background writer at
 The general lesson: when a run cannot get far enough to save the state that would
 make it fast, progress is not slow, it is impossible, and every retry is a
 reproduction of the same experiment.
+## The guard that checks for null but not for "no"
+
+The title reads a 64-bit field, tests it, and then dereferences it:
+
+```
+0x052ec9ed  48 8b 47 30    mov   rax, [rdi + 0x30]
+0x052ec9f1  48 85 c0       test  rax, rax
+0x052ec9f4  74 2b          je    0x52eca21
+0x052ec9f6  0f b7 48 08    movzx ecx, word [rax + 8]     <- fault on rax = -1
+```
+
+`test rax, rax` rejects zero and nothing else. A caller that stores all-ones —
+the ordinary C idiom for "no such object" — passes the test and the very next
+instruction reads through it. The fault is reported as
+`read 0xffffffffffffffff: outside the address space`.
+
+Two things follow, and they are worth separating, because only the first is
+ours to fix.
+
+**What the title does is a bug in the title.** A sentinel is not a pointer, and
+checking one is the caller's job. But it is not our call to make on their
+behalf, and their check is not wrong in isolation — it is wrong given a value
+that some other part of their code wrote.
+
+**What matters for the layer is whether we can produce that value.** We have a
+sentinel of our own, and it is deliberately all-ones:
+
+```rust
+pub const CODE: usize = usize::MAX;      // crates/victory-gpu/src/resource.rs:39
+pub const MEMORY: usize = usize::MAX - 1; // crates/victory-gpu/src/resource.rs:47
+```
+
+These tag a *view*: a resource handle the shader translator emits means "read
+this from console code" or "read this from title memory by address" rather than
+"read this descriptor". They live inside translated shader constants, not in
+the title's own structures — so they are not, on the evidence gathered so far,
+what lands at `[rdi + 0x30]`.
+
+The honest position: the sentinel read is now the first thing that stops a run,
+because the watchdog reporter in front of it was bypassed, and **the source of
+the all-ones value is not yet identified.** Recording it as an open defect is
+more useful than patching the reader, because patching the reader would hide a
+value that some producer is still writing.
+
+### Why there is no page patch for this one
+
+An earlier reporter did get a page patch, and the difference is instructive.
+`0x023cf683` was reached only through one comparison, so NOPping that branch was
+a complete answer. `0x052ec9f6` sits on the normal path — it is the title reading
+a field it expects to be a pointer, thousands of times a frame. There is no
+branch to redirect and no store to skip: skipping the read would leave `ecx`
+holding whatever the previous instruction left there and hand a garbage count to
+whatever uses it next.
+
+So this one is left alone deliberately. A patch that makes a wrong value look
+acceptable is worse than the fault, because the fault is at least located.
+
+## A pagefile that cannot grow as fast as the layer asks it to
+
+One run ended in a Rust abort, `0xc0000409`, with 22 warnings inside a 0.26 s
+window, and the counts for these patterns are **zero in every earlier run**:
+
+```
+16 x victory_hle::modules::xmem: mapping physical pages failed (not a placeholder?)
+       address=0x766c10000 len=65536
+       error=The paging file is too small for this operation to complete.
+ 5 x victory_hle::modules::dstorage: request failed: reading the source ...
+ 1 x victory_gpu::queue: a page mapping failed pool=0xe1c800000
+   -> memory allocation of ... failed
+```
+
+The error is worth reading exactly. `ERROR_COMMITMENT_LIMIT` is documented as
+"the paging file is too small for this operation to complete" and it is returned
+when *committing* fails, not when the system is merely short of free RAM. What
+made it surprising here is that the machine had room on paper: commit limit
+49,216 MB with 6,469 MB free at the time of checking, and D: carrying a pagefile
+allowed to reach 32,768 MB while holding 21,356 MB.
+
+The likely reason is the initial size. Both pagefiles are configured
+`initial 16 MB, max 32768 MB` — growth is on demand, in a burst, and the layer
+was asking for 64 KiB mappings at tens of megabytes a second. A pagefile that
+must extend itself first can lose that race even with the capacity available,
+and `ERROR_COMMITMENT_LIMIT` is what losing it looks like.
+
+This is not something the layer can fix, and it is not something an
+unelevated process can change. It is recorded here so the next person to see
+`0xc0000409` next to a burst of `mapping physical pages failed` does not spend a
+day looking for a leak: check the pagefile's *initial* size, not only its
+maximum.
