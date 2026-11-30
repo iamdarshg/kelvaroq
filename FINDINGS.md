@@ -532,8 +532,43 @@ failure mode spelled out (`NONE - runs will die at 0x23cf683`) so an absent
 patch is visible before the run rather than after it.
 
 ```
-$env:VICTORY_IMAGE_PATCH = '0x23cf670:7511:eb1c'
+$env:VICTORY_IMAGE_PATCH = '0x23cf670:7511:eb1c,0x2215bdc:732e:9090'
 ```
+
+### The second reporter is a frame-time watchdog, and its threshold is readable
+
+The `0x2215c35` reporter is not the same check as the GPU locator one. It is a
+timeout, and unlike most of the title's control flow its threshold is a plain
+constant in `.rdata`, so it can be read rather than guessed:
+
+```
+0x2215ada  vmovss   xmm6, [rip + 0x3f440f2]   -> 0x6159bd4   float 2.0
+0x2215ae2  vmovss   xmm7, [rip + 0x3f44336]   -> 0x6159e20   float 300.0
+0x2215bc2  vmulss   xmm8, xmm0, [rip + 0x7c399f6]   elapsed x a scale
+0x2215bd8  vucomiss xmm8, xmm7
+0x2215bdc  73 2e    jae 0x2215c0c                    <- over budget: report
+0x2215bde  ...                                        advance and continue
+```
+
+`jae 0x2215c0c` is reached only from there — the preceding `jmp 0x2215af6` at
+`0x2215c07` jumps away — so disabling that one branch removes the reporting path
+and nothing else. What the scale constant at `0x9e4f5c0` holds cannot be read
+statically: the address lies past `.data`'s raw size, so it is zero-initialised
+and written at run time. Do not retry a static read of it.
+
+What is measured instead, and is enough to design against: every run that
+reached this reporter logged stalls of **1,411 / 1,445 / 1,463 / 1,949 ms**
+immediately before the abort, and **every one of those stalls ended on a
+`first bind pipeline=` line**. So the complaint is real — frames far longer than
+they should be — and its cause is a shader-compile inside the frame, which is
+the same defect the warm-up cache work addresses.
+
+The patch `73 2e -> 90 90` is a **diagnostic, not a fix**. It hides the long
+frames; it does not shorten them. It is in place to answer the one question
+repeated retries could not: with the reporter out of the way, does the title get
+past the intro prestream, or does something else stop it next? A run that
+survives that point proves the reporter was the blocker. It does not prove the
+stalls are gone, and it must not be reported as though it did.
 ### A loop that retrying cannot escape
 
 The recipe list is what tells a run which pipelines to precompile. It was
