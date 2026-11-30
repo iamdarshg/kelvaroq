@@ -1,0 +1,84 @@
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 1242d09..f07963d 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1474,14 +1474,51 @@ fn host_commit_floor_from(value: Option<&str>) -> u64 {
+ /// [`host_commit_floor`] keeps back. A host that will not answer counts as
+ /// room: the gate is a courtesy to a busy machine, never a way to refuse
+ /// uploads outright on a host that cannot be measured.
++///
++/// A refusal is logged, at most once every few seconds, because a gate that
++/// refuses silently is indistinguishable from a gate that is not there: the
++/// visible symptom of either is the same `uploads_waiting_for_vram` climbing
++/// while nothing is uploaded, and the two want opposite responses. One run
++/// killed this way showed only the allocation that failed, with no record
++/// that we had been declining to make copies for minutes beforehand.
+ #[cfg(windows)]
+ fn host_commit_ok() -> bool {
++    use std::sync::Mutex;
++    const ANNOUNCE: std::time::Duration = std::time::Duration::from_secs(5);
++    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+     let floor = host_commit_floor();
+     if floor == 0 {
+         return true;
+     }
+-    match crate::host::available_commit() {
+-        Some(free) => free > floor,
++    let free = crate::host::available_commit();
++    let ok = commit_verdict(free, floor);
++    if !ok && floor != 0 && matches!(free, Some(f) if f <= floor) {
++        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++        if last.is_none_or(|t| t.elapsed() >= ANNOUNCE) {
++            *last = Some(std::time::Instant::now());
++            drop(last);
++            tracing::warn!(
++                free_mb = free.unwrap_or(0) >> 20,
++                floor_mb = floor >> 20,
++                "the host is short of committed memory: holding back host copies until it recovers"
++            );
++        }
++    }
++    ok
++}
++
++/// The decision behind [`host_commit_ok`], separated so it can be tested
++/// without an environment or a host: `free` is what the system reports as
++/// committed bytes still available, and `floor` is what must stay back.
++///
++/// A host that will not answer (`None`) counts as room. That is deliberate:
++/// the gate is a courtesy to a busy machine, never a way to refuse every
++/// upload on a host that cannot be measured, and a measurement that fails
++/// once must not silently disable the run.
++#[cfg(windows)]
++fn commit_verdict(free: Option<u64>, floor: u64) -> bool {
++    match free {
++        Some(bytes) => bytes > floor,
+         None => true,
+     }
+ }
+@@ -4680,10 +4717,20 @@ mod host_commit_gate {
+         // 5,193 MB of commit free against a 12-14 GB engine. `room()` is the
+         // conjunction of the two gates, so a false commit side must be able
+         // to veto a true card side.
+-        let gate = |card: bool, commit: bool| card && commit;
+-        assert!(gate(true, true), "both have room: upload");
+-        assert!(!gate(true, false), "the card has room but the host does not: refuse");
+-        assert!(!gate(false, true), "the host has room but the card does not: refuse");
+-        assert!(!gate(false, false), "neither: refuse");
++        let room = |card: bool, commit: bool| card && commit;
++        assert!(room(true, true), "both have room: upload");
++        assert!(!room(true, false), "the card has room but the host does not: refuse");
++        assert!(!room(false, true), "the host has room but the card does not: refuse");
++        assert!(!room(false, false), "neither: refuse");
++
++        // The real decision, not the shape of it. A floor of zero is the
++        // documented way to switch the gate off, and an unanswerable host
++        // must not be treated as full.
++        let mib = 1u64 << 20;
++        assert!(super::commit_verdict(Some(8_000 * mib), 1_536 * mib), "plenty free");
++        assert!(!super::commit_verdict(Some(1_536 * mib), 1_536 * mib), "exactly the floor is not room");
++        assert!(!super::commit_verdict(Some(1_535 * mib), 1_536 * mib), "below the floor");
++        assert!(!super::commit_verdict(Some(0), 1_536 * mib), "nothing free");
++        assert!(super::commit_verdict(None, 1_536 * mib), "a host that will not answer is not full");
+     }
+ }
