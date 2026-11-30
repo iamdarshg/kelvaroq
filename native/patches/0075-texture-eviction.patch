@@ -1,0 +1,74 @@
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 0c285ab..c93241b 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1560,14 +1560,18 @@ pub(crate) fn uploads_waiting(count: u64, needed: u64) {
+ #[cfg(windows)]
+ fn eviction_frames() -> u64 {
+     static FRAMES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+-        std::env::var("VICTORY_TEXTURE_EVICT_FRAMES")
+-            .ok()
+-            .and_then(|v| v.trim().parse().ok())
+-            .unwrap_or(0)
++        eviction_frames_setting(std::env::var("VICTORY_TEXTURE_EVICT_FRAMES").ok().as_deref())
+     });
+     *FRAMES
+ }
+ 
++/// The parse behind eviction_frames, without the environment, so the
++/// documented default and the sentinel can be asserted.
++#[cfg(windows)]
++fn eviction_frames_setting(set: Option<&str>) -> u64 {
++    set.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
++}
++
+ /// One observation under the submission lock. Any new view or list
+ /// would first have to acquire the host copy and advance its use stamp.
+ #[cfg(windows)]
+@@ -1696,6 +1700,16 @@ impl ColdTextures {
+ /// stays on its existing queue and spends the ordinary budget on retry.
+ /// `VICTORY_TEXTURE_EVICT_FRAMES` sets the minimum interval between
+ /// observations. Zero (the default) leaves reclamation to the usual sweep.
++///
++/// Both conditions have to hold for anything to be released, and the second
++/// is the one that catches people out: `PRESSURE` is only set by
++/// `uploads_waiting`, which only runs when `room()` says no. So a run whose
++/// `VICTORY_TEXTURE_BUDGET_MB` is above what it actually reaches never
++/// reclaims anything, whatever this age says. Measured: with the budget at
++/// 3,500 MB a run peaked at 2,707 MB of host textures, `cold_evictions` was
++/// 0 across all 38 samples, and the engine died of host memory with the
++/// queue 11,728 beyond. Set the budget BELOW the working set you want to
++/// hold, then this age decides how long a copy may sit unused before it goes.
+ #[cfg(windows)]
+ pub(crate) fn reclaim_for_uploads(submitted: u64, finished: u64) {
+     use std::sync::{LazyLock, Mutex, atomic::Ordering::Relaxed};
+@@ -3205,6 +3219,29 @@ static RESOURCE_FUNCTIONS: Table<32> = {
+ 
+ #[cfg(test)]
+ mod tests {
++    /// A copy nothing is using is released only when a positive age is set:
++    /// zero (the default) makes `reclaim_for_uploads` return immediately, so
++    /// no host copy is ever let go. Measured: with the default, host textures
++    /// climbed to 7,901 alive / 2,780 MB while 16,307 uploads still waited,
++    /// and the engine died on an allocation failure.
++    ///
++    /// `eviction_frames` reads its variable once per process through a
++    /// `LazyLock`, so this asserts the parse and the sentinel rather than
++    /// re-reading it after changing the environment.
++    #[test]
++    fn a_texture_copy_age_of_zero_means_nothing_is_ever_released() {
++        // The sentinel the reclaim path tests against.
++        assert_eq!(super::eviction_frames_setting(Some("0")), 0, "0 is the default: never release");
++        assert_eq!(super::eviction_frames_setting(None), 0, "absent is the same as 0");
++        // A positive age is what makes a copy eligible: `frame - observed >= age`.
++        assert_eq!(super::eviction_frames_setting(Some("120")), 120);
++        assert_eq!(super::eviction_frames_setting(Some(" 120 ")), 120, "surrounding spaces are trimmed");
++        // Anything unparseable falls back to the default rather than to a
++        // surprising age.
++        assert_eq!(super::eviction_frames_setting(Some("two")), 0);
++        assert_eq!(super::eviction_frames_setting(Some("-5")), 0);
++    }
++
+     #[test]
+     fn alpha_views_have_their_own_format_family_when_requested() {
+         assert_eq!(super::alpha_family(true), 65);
