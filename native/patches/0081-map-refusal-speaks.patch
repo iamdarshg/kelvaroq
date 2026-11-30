@@ -1,5 +1,5 @@
 diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
-index 4efb40c..8393fe4 100644
+index 4efb40c..278965b 100644
 --- a/crates/victory-hle/src/modules/xmem.rs
 +++ b/crates/victory-hle/src/modules/xmem.rs
 @@ -837,10 +837,27 @@ pub extern "system" fn XMemMapPhysicalPages(
@@ -7,7 +7,7 @@ index 4efb40c..8393fe4 100644
      // until it is committed. A read of title memory in place must not fall
      // into that gap (`victory_gpu::title_memory_remapping`).
 -    let _changing = victory_gpu::title_memory_remapping_in(|| {
-+    let mapped = victory_gpu::title_memory_remapping_in(|| {
++    let _mapped = victory_gpu::title_memory_remapping_in(|| {
          remapping_extent(&physical, address as usize, n.checked_mul(PAGE)?)
      });
 -    map_pages_locked(&mut physical, address, n, pages)

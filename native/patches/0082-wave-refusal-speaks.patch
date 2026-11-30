@@ -1,0 +1,56 @@
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index cdd8c14..a5032dd 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -82,6 +82,11 @@
+ 
+ mod bitcode;
+ mod container;
++// Host-verification tests of the view-heap clamp, the `resource` sentinels,
++// the spilled-user-data identification and the `PSV0` lane words: those
++// live behind private modules, so they need an in-crate module.
++#[cfg(test)]
++mod host_verify_tests;
+ #[cfg(all(test, windows))]
+ mod diff_tests;
+ #[cfg(all(test, windows))]
+@@ -561,9 +566,38 @@ fn emit_with_paired(
+             Err(e) if std::env::var_os("VICTORY_WAVE_WHY").is_some() => {
+                 eprintln!("paired wave64 compute unavailable: {e}");
+             }
+-            _ => {}
++            // The translator cannot pair this program, so it keeps 64-lane waves
++            // and the device refuses it outright. That refusal names the program
++            // and nothing else, so the reason has to be said here: it is the
++            // difference between a shader the layer cannot express and a bug.
++            Err(e) => eprintln!("wave64 compute kept at 64: pairing refused: {e}"),
++            Ok((_, other)) => eprintln!("wave64 compute kept at {other:?}: pairing returned another width"),
+         }
+     }
++    // A compute program that still asks for 64-lane waves on a host of 32 lanes
++    // cannot be created at all: the shader stage is refused and the pipeline is
++    // lost for the rest of the run. The device only says why with the D3D12 debug
++    // layer on, so the translator names the program and what became of the paired
++    // retry, unconditionally. Measured once: a run bound 496 programs at 32 lanes,
++    // 517 with no stated width, and exactly one at 64 - and that one was refused
++    // on every launch with no line saying so.
++    if native.stage == HwStage::Cs
++        && native.wave64
++        && lower::host_max_wave() == 32
++        && matches!(&original, Ok((_, Some(64))))
++    {
++        let state = if !allow_paired {
++            "is off: VICTORY_WAVE64_PAIRED is not set"
++        } else if !needs_pair {
++            "was not requested by this program"
++        } else {
++            "was tried and refused it"
++        };
++        eprintln!(
++            "wave64 compute cannot run on host waves of {}: pairing {state}",
++            lower::host_max_wave()
++        );
++    }
+     let original = original.map(|(shader, _)| shader);
+     // Retry unsupported programs only. Threading can separate an unknown
+     // register value from its apparent use on a mutually exclusive path.
