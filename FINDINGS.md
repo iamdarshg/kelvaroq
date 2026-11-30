@@ -319,7 +319,9 @@ private bytes still climb there, it is a leak.
 - `VICTORY_UMA_POOL_COMMIT_MB` bounds the pool's committed charge. Measured
   `pool_charge_mib` fell 6143 → 2971 when it was set to 3000, and frames
   reached went **up** (5,970 → 6,528), so the pool was competing with the
-  texture queue for the same host memory.
+  texture queue for the same host memory. The recommended pairing is
+  `VICTORY_UMA_POOL_OPEN_MB=4096` with `VICTORY_UMA_POOL_COMMIT_MB=3000`, not
+  6144; a launcher that still says 6144 contradicts this table.
 - `VICTORY_LAZY_TEXTURES=0` must stay off. It is the eager-copy regression
   switch: it took host textures from 1,605 alive / 1,095 MB to 8,011 alive /
   6,530 MB and produced 79 `no card copy` refusals per run.
