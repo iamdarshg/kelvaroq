@@ -248,6 +248,68 @@ Where the host memory goes, at death (`victory_gpu::copystat`):
 (2994 MB), 14505 waiting` — the texture queue is still 14,500 behind when the
 process runs out of address-space commitment to work in.
 
+### Where the 12 GB actually sits — the memory map, and a trap in the counters
+
+The per-feature counters (`copystat`) do not add up to the process's private
+bytes, and chasing the difference is wasted effort: the sum of the counters is
+about 8,350 MB of a 12,337 MB process. Two of the counter lines look additive
+but are not — `host textures: 6856 alive 2798 MB` is the **total**, and
+`host copies the title fills … 2200 MB` plus `host copies the host renders to or
+writes … 598 MB` are its **breakdown** (2200 + 598 = 2798). Summing all three
+triple-counts host textures and invents a phantom 2,798 MB.
+
+The counter that does close the account is `memory map`, which walks
+`VirtualQuery` over the whole address space and buckets every region by kind.
+One sample, mid-run, at 12,337 MB private:
+
+| kind | reserved | resident |
+|---|---|---|
+| the title's heaps (private, console addresses) | 4,628 MB | 1,414 MB |
+| **views of the title's pages (mapped, console addresses)** | **11,928 MB** | 1,631 MB |
+| process heap segments (private, 15.8 MB each) | 813 MB | 751 MB |
+| windows of title memory and other 4 MiB allocations | 23 MB | 17 MB |
+| write-combined (buffers shared with the card) | 3,693 MB | 463 MB |
+| other private allocations of 1 MB and more | 2,303 MB | 1,653 MB |
+| other private allocations under 1 MB | 0 MB | 0 MB |
+| files and other mappings at host addresses | 5,312 MB | 3,458 MB |
+| programs and libraries | 483 MB | 211 MB |
+| **total** | **29,183 MB** | **9,598 MB** |
+
+Two things follow. First, the process holds **29 GB of address space for 9.6 GB
+resident**, and the private-byte figure sits between them — it is commitment,
+not residency, that runs out. Second, the single largest reserved kind is
+**views of the title's pages at 11,928 MB**, four times the 2,971 MB the UMA
+pool reports as committed. The pool's sections are `SEC_COMMIT`
+(`crates/victory-gpu/src/inplace.rs:889` and `:973`), and a committed section
+charges the pagefile for its whole size at creation, not only for the pages
+that are touched. That is the 4× — and it means
+`VICTORY_UMA_POOL_COMMIT_MB` under-reports what the pool really costs.
+
+`memory map` costs 2,291 ms for 107,378 regions, which is why it is one line
+every 30 s and off with `VICTORY_MEMORY_MAP=0`.
+
+### The growth is a leak, not a plateau — measured
+
+Private bytes over the run that died, sampled every ~15 s: 7,050 → 7,421 →
+8,818 → 9,114 → 9,552 → 9,856 → 9,909 → 10,461 → 10,913 → 11,620 → **12,142 MB**
+in 3m 22s, i.e. about 24 MB/s, monotone. Which counter tracks it:
+
+| counter | first | last | change |
+|---|---|---|---|
+| our own allocations | 721 MB | 1,280 MB | +559 MB |
+| host textures | 183 MB | 2,798 MB | +2,615 MB |
+| title textures with no host copy yet | 95 MB | 7,859 MB | +7,764 MB |
+| UMA pool committed | 2,971 MB | 2,971 MB | **+0 MB** |
+| host lists alive | 0 | 0 | +0 |
+
+So the pool is flat and the two growing items are the host copies of textures
+and the title's own texture storage as it streams in. Neither is a runaway
+allocator: the run was pulling textures off a 33 MB/s link the whole time, and
+3m 22s × 33 MB/s ≈ 6.6 GB, which is the order of the growth. **A slower
+streaming rate therefore also looks like a slower leak.** The distinguishing
+test is a run left idle on the account picker, where nothing streams: if
+private bytes still climb there, it is a leak.
+
 ### The knobs that bound it
 
 - `VICTORY_TEXTURE_BUDGET_MB` caps the indexed upload budget directly
@@ -270,9 +332,15 @@ to produce a fake crash that costs minutes to reproduce:
 - card memory free below `-VramMinMb` (default 6600). The engine's budget
   comes from DXGI, so another process on the card shrinks it silently and the
   world buffer falls back to host memory.
-- host RAM free below 3,500 MB or commit left below 2,500 MB. This one exists
-  because the memory wall above kills the engine on an allocation failure, and
-  because a 23.2 GB host running this title has driven `explorer.exe` to zero
+- host RAM free below **14,000 MB** or commit left below **14,000 MB**. Raised
+  from 3,500 / 2,500 after measurement: a run that reached frame 5,767 was at
+  12,337 MB private with 802 MB of the PC free and 583 MB left to commit, and
+  died one sample later on `memory allocation of 3507784 bytes failed`. The
+  engine grows into whatever the host leaves it and stops at no budget of its
+  own, so the gate has to reserve the whole measured peak plus a margin. The
+  old figure let runs start that could only ever end the same way, which cost
+  three and a half minutes each time. This gate exists for a second reason
+  too: a 23.2 GB host running this title has driven `explorer.exe` to zero
   processes once.
 
 Neither gate is a fix. They stop runs that cannot succeed from being mistaken
