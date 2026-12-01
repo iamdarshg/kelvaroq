@@ -1591,3 +1591,63 @@ watchdog kills it when it is not. Measured this session: the same flags produced
 an 11-minute run at flat 9,510 MB on 2026-12-01 19:42, and died at 11,577 MB
 peak two hours later with a Python job running. **The difference was the host,
 not the layer.**
+
+## The loading screen is gated on host RAM, not on the disk or the card
+
+Measured 2026-12-02 over four launches with the same title and the same keys.
+The sequence in every one is the same three steps, and only the third fails.
+
+1. The texture queue drains, then empties: `uploaded so far 202 MB, 0 waiting`.
+   The loading screen is finished at that point and the title asks for more.
+2. The title then dumps a whole scene at once. One run went
+   `0 -> 84 -> 666 -> 1702 -> 5984 -> 12535 -> 17496 waiting` in about 40 s.
+3. Uploads stop, not because the card is full (2,874 MB in use of a 7,188 MB
+   budget, 6,469 MB usable at the 90 percent line), but because the host has
+   no RAM left to hold the copies the card would receive:
+   `the host is short of RAM: holding back host copies before the desktop pays
+   for them free_mb=1979 floor_mb=2048`.
+
+So on this 23,764 MB host the loading screens are a memory problem wearing a
+progress bar. Two measurements bound it:
+
+- Refuted: the disk. With the queue stalled, `E:` read 0 B/s in three
+  consecutive 2 s samples and the engine's `ReadOperationCount` was unchanged
+  over 30 s. Moving the streamed data to the NVMe would not shorten a screen.
+- Refuted: the per-frame texture budget. Raising it to the fork's 250 ms
+  per-pass changed nothing, because the budget was never reached while 0 slots
+  were due; the queue only grows once the host refuses the copies.
+
+### What did move the number
+
+In order of measured effect on the engine's own peak:
+
+| change | peak private |
+|---|---|
+| none (baseline this session) | 13,325 MB |
+| driver shader cache cleared before launch | 11,007 MB |
+| + `VICTORY_LAZY_REMAP=1` | 9,173 MB |
+
+`VICTORY_LAZY_REMAP=1` is the single largest lever: `views of the title's
+pages` reserved grew +6,764 MB with eager mapping and +4,587 MB with the
+lazy handler, and resident grew +3,019 MB against +1,824 MB. That is the
+difference between a run that reaches 10.9 GB and dies and one that reaches
+9.2 GB, and 9.2 GB is inside what this host can hold when its owner's own
+work is quiet.
+
+### Still not reached
+
+No run has entered the world. Every one ends with the queue in the thousands
+and the host at its floor, and the cap or the watchdog then stops it. The
+remaining gap on a busy host is about 4 GB, and it is other processes' memory,
+not ours to take.
+
+## A fix already in the binary that ran in no run
+
+`VICTORY_DISPLAY_MODE` was set by the tuning script to `1920x1080` and the
+layer did report `display mode reported to the title width=1920 height=1080`.
+The title ignored it and made a `presenting to a window width=3840 height=2160`
+swap chain anyway, which `fit_into` then shrank to 1834x1032 - four times the
+pixels, made and thrown away. Changing the layer to answer the host screen by
+default is right on its own terms, but it does not recover this title's cost,
+because the title does not consult the answer before sizing its buffers. Said
+plainly here so the change is not mistaken for a win it did not deliver.
