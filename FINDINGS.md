@@ -1124,3 +1124,31 @@ when the last `Arc<Section>` drops.
 This is the same lesson as the scripted-input switch, one layer down: **a
 subsystem that reports nothing is not evidence that it does nothing.** Both
 were silent, and both silences were read as answers.
+
+## Reserved flat can mean two opposite things
+
+`memory map` reports `reserved` and `resident` per kind of mapping. Between the
+first and last sample of a run, `reserved` for the title's pages rose 6,427 to
+13,691 MB while `resident` rose far less. That figure alone cannot answer the
+question that matters:
+
+1. the title never gives address space back, so it grows with the workload;
+2. the title gives it back and the host keeps the reservation, so it grows
+   because of us.
+
+Both leave `reserved` climbing, because a reservation we failed to release still
+counts exactly like one the title never released. `XMemVirtualAlloc` was the
+place that could tell them apart and it said nothing: its only log line is
+guarded by `base.is_null()`, so every `MEM_RELEASE` - the calls that give memory
+back - produced no output at all. The switch was not broken, it was silent, and
+a silent switch reads as an absent one. That is the same defect twice in one
+session, in `VICTORY_KEYS` and here.
+
+Releases are now counted with the bytes returned and the ones the host refused,
+printed every 256 calls so a run that never releases still says so once.
+
+The general rule this session keeps re-learning: **before blaming a subsystem
+for doing nothing, make it say something.** Every time a diagnostic was added
+to a quiet path, the answer arrived in one run - the refused pipeline field, the
+refused page mapping, the wave-64 program, the scripted keys. Every time the
+answer stayed missing, the path had no voice.

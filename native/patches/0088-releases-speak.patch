@@ -1,0 +1,35 @@
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index 289e7a5..cc169c1 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -168,7 +168,29 @@ pub extern "system" fn XMemVirtualAlloc(
+     if !at.is_null() && placeholder && lazy::enabled() {
+         physical().reservations.insert(at as usize, at as usize + size);
+     }
+-    if base.is_null() {
++    if kind & MEM_RELEASE != 0 {
++        // The title giving address space back, which the reservation figures in
++        // `memory map` cannot distinguish from the title never asking for it:
++        // both leave `reserved` flat. Counting the release is the only way to
++        // tell "it frees and we hold it" from "it never frees".
++        static RELEASES: AtomicUsize = AtomicUsize::new(0);
++        static RELEASED_BYTES: AtomicUsize = AtomicUsize::new(0);
++        static REFUSED: AtomicUsize = AtomicUsize::new(0);
++        let count = RELEASES.fetch_add(1, Ordering::Relaxed) + 1;
++        if at.is_null() {
++            REFUSED.fetch_add(1, Ordering::Relaxed);
++        } else {
++            RELEASED_BYTES.fetch_add(size, Ordering::Relaxed);
++        }
++        if count % 256 == 1 {
++            tracing::info!(
++                releases = count,
++                released_mb = RELEASED_BYTES.load(Ordering::Relaxed) / MIB,
++                refused = REFUSED.load(Ordering::Relaxed),
++                "XMemVirtualAlloc releases: address space the title asked the host to give back"
++            );
++        }
++    } else if base.is_null() {
+         tracing::debug!(
+             size,
+             kind = format_args!("{kind:#x}"),
