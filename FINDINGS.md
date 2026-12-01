@@ -1542,3 +1542,52 @@ on host memory.
   picker to one key-art loading screen and then to a second, different one. The
   draw count stays at 11-13 because those screens are 11-13 draw frames; open
   world frames are in the hundreds.
+
+## The loading screen needs the host, not the disk, and the host does not have it
+
+Measured across 2026-12-01 evening, after the 8 GB driver cache was cleared and
+every fix above was in the binary.
+
+The title reaches its key-art loading screens and stays there. The texture queue
+is the thing it waits for, and that queue is gated on host memory:
+
+```
+t= 65s  up   562 (  202 MB) wait     72 |  13 draws | eng  9,117 MB free 5,179 MB
+t=130s  up   648 (  270 MB) wait     19 |  12 draws | eng  9,522 MB free 3,456 MB
+t=195s  up  5461 ( 1323 MB) wait   7283 |  12 draws | eng 11,356 MB free 1,508 MB
+```
+
+Uploads run while the host has room, and stop the moment `room()` refuses.
+`short of RAM` fired 7 times in that run with free RAM between 1,064 and
+6,446 MB. So the sequence is: the title streams textures, uploads push the
+engine to ~11 GB, the host drops under the floor, the gate holds the uploads
+back, the queue never drains, the loading screen never finishes.
+
+A memory map diff over one run shows where the growth is, and it is not one
+thing:
+
+```
+the title's heaps                reserve   4558 ->   4628 (   +70)  resident   203 ->  1554 (+1351)
+views of the title's pages       reserve   6841 ->  13091 ( +6250)  resident    10 ->  2648 (+2638)
+process heap segments            reserve     94 ->    862 (  +768)  resident    92 ->   856 (  +764)
+write-combined                   reserve    294 ->   3392 ( +3098)  resident   281 ->   637 (  +356)
+other private allocations >1 MB  reserve    497 ->   2249 ( +1752)  resident   467 ->  2181 (+1714)
+files and other mappings         reserve    386 ->    658 (  +272)  resident   375 ->   134 (  -241)
+```
+
+Every kind fills, and `views of the title's pages` doubles its reservation. No
+single knob owns this; the title genuinely works in about 10-13 GB.
+
+### The capacity arithmetic, stated plainly
+
+- Host: 23,764 MB total.
+- Engine at world load: 7,427 MB minimum, 10,306 MB in the best run, 13,325 MB
+  at the worst observed peak.
+- The user's own work routinely holds 7-18 GB: on 2026-12-01 at 23:44 a Python
+  job held 7,662 MB across 7 processes, with node at 3,965 MB across 16.
+
+So a run fits only in the windows where the host happens to be free, and the
+watchdog kills it when it is not. Measured this session: the same flags produced
+an 11-minute run at flat 9,510 MB on 2026-12-01 19:42, and died at 11,577 MB
+peak two hours later with a Python job running. **The difference was the host,
+not the layer.**
