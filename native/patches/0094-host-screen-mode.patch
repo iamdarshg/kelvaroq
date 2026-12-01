@@ -1,0 +1,66 @@
+diff --git a/crates/victory-gpu/src/dxgi.rs b/crates/victory-gpu/src/dxgi.rs
+index 0df42e6..63af078 100644
+--- a/crates/victory-gpu/src/dxgi.rs
++++ b/crates/victory-gpu/src/dxgi.rs
+@@ -224,9 +224,17 @@ const _: () = assert!(size_of::<Mode>() == 32);
+ 
+ /// The size of the display the console reports: `VICTORY_DISPLAY_MODE=WxH`
+ /// if set (as a console reports the television it is plugged into: a
+-/// Series X on a 1080p set lists a 1080p mode), else 3840x2160.
+-/// shortcut: not yet the host display's own size by default; make it so
+-/// once a title is seen to render for the mode it is given.
++/// Series X on a 1080p set lists a 1080p mode), else the host screen.
++///
++/// This used to fall back to 3840x2160 - a console on a 4K set. Measured
++/// 2026-12-02: the host screen is 1920x1080, so the title was told its
++/// display was four times the size of the glass in front of it, and it made
++/// every render target, every depth surface and every full-screen pass for
++/// 3,840 x 2,160 before the window was shrunk to fit. A title that renders
++/// for the mode it is given - which `fit_into` exists because of - therefore
++/// paid four times over for a picture it could not show.
++/// `VICTORY_DISPLAY_MODE=3840x2160` restores the old answer exactly, so a
++/// run can still be compared against it.
+ fn display_size() -> (u32, u32) {
+     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+     *SIZE.get_or_init(|| {
+@@ -234,15 +242,36 @@ fn display_size() -> (u32, u32) {
+             let (w, h) = v.trim().split_once(['x', 'X'])?;
+             Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+         });
+-        let size = match asked {
+-            Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => (w, h),
+-            _ => (3840, 2160),
++        let (size, from) = match asked {
++            Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => {
++                ((w, h), "the variable")
++            }
++            _ => (host_screen().unwrap_or((3840, 2160)), "the host screen"),
+         };
+-        tracing::info!(width = size.0, height = size.1, "display mode reported to the title");
++        tracing::info!(
++            width = size.0,
++            height = size.1,
++            from,
++            "display mode reported to the title"
++        );
+         size
+     })
+ }
+ 
++/// The host primary screen, in physical pixels.
++///
++/// `GetSystemMetrics` is asked for `SM_CXSCREEN` / `SM_CYSCREEN`, the primary
++/// screen's size in pixels. A smaller screen than the title asked for is what
++/// it should be told about, because it can always render larger and let the
++/// swap chain scale down, but it cannot get the cost of a larger one back.
++#[cfg(windows)]
++fn host_screen() -> Option<(u32, u32)> {
++    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
++    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
++    let size = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
++    ((640..=7680).contains(&size.0) && (360..=4320).contains(&size.1)).then_some(size)
++}
++
+ /// The console's mode list: one 4K mode at 60 Hz (the title looks
+ /// for a 120 Hz one to allow 120 Hz frame intervals).
+ /// shortcut: fixed mode, not the host display's; report the host's rates if

@@ -1,0 +1,41 @@
+diff --git a/crates/victory-hle/src/modules/xmem/lazy.rs b/crates/victory-hle/src/modules/xmem/lazy.rs
+index 9b2d6b7..e2deac8 100644
+--- a/crates/victory-hle/src/modules/xmem/lazy.rs
++++ b/crates/victory-hle/src/modules/xmem/lazy.rs
+@@ -72,7 +72,18 @@ thread_local! { static KERNEL: Cell<Option<u64>> = const { Cell::new(None) }; }
+ 
+ pub(super) fn enabled() -> bool {
+     static ON: LazyLock<bool> = LazyLock::new(|| {
+-        std::env::var_os("VICTORY_LAZY_REMAP").is_some_and(|v| v == "1") && install()
++        let asked = std::env::var_os("VICTORY_LAZY_REMAP").is_some_and(|v| v == "1");
++            let on = asked && install();
++            match (asked, on) {
++                (false, _) => tracing::info!(
++                    "VICTORY_LAZY_REMAP is not set: every page mapping is eager, so each one shows its pages the moment it is made"
++                ),
++                (true, false) => tracing::warn!(
++                    "VICTORY_LAZY_REMAP=1 was asked for and the handler did not install: falling back to eager section views"
++                ),
++                (true, true) => {}
++            }
++            on
+     });
+     *ON
+ }
+@@ -85,6 +96,16 @@ fn install() -> bool {
+             // SAFETY: lookup pins the section and clips each result to its
+             // committed page and the caller's range.
+             unsafe { victory_gpu::remap::register(lookup, backing_used, report) };
++                // Said on success too, and that is the point of the line:
++                // the failure path below already spoke, so a silent log
++                // meant either "installed" or "never asked", and a
++                // measurement of this switch could not tell them apart.
++                // Measured 2026-12-01: VICTORY_LAZY_REMAP=1 was set, no
++                // failure line appeared, and remaps_requested_s stayed at
++                // 358 a second - the switch had been read, silently.
++                tracing::info!(
++                    "the lazy page handler is installed: section views are made on the first touch"
++                );
+         } else {
+             tracing::warn!("could not install the lazy page handler, using eager section views");
+         }
