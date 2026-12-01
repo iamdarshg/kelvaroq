@@ -1,5 +1,5 @@
 diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
-index 999d9ee..1b3aed2 100644
+index 999d9ee..45f4b51 100644
 --- a/crates/victory-gpu/src/resource.rs
 +++ b/crates/victory-gpu/src/resource.rs
 @@ -1436,7 +1436,7 @@ pub(crate) fn host_made(
@@ -11,7 +11,7 @@ index 999d9ee..1b3aed2 100644
  }
  
  /// Committed bytes the host must keep free for everything that is not this
-@@ -1523,6 +1523,52 @@ fn commit_verdict(free: Option<u64>, floor: u64) -> bool {
+@@ -1523,6 +1523,76 @@ fn commit_verdict(free: Option<u64>, floor: u64) -> bool {
      }
  }
  
@@ -52,19 +52,43 @@ index 999d9ee..1b3aed2 100644
 +
 +/// Whether free RAM is above [`host_ram_floor`]. Same courtesy as the commit
 +/// gate: a host that will not answer counts as room.
++///
++/// This one has to speak, for the same reason the commit gate does. A refusal
++/// that says nothing is indistinguishable from a queue that stopped for its own
++/// reasons, and the run of 2026-12-01 was diagnosed only by reading the memory
++/// figures out of an unrelated line. The interval is the same five seconds, so a
++/// host that sits just under the floor for a minute costs twelve lines, not one
++/// per frame.
 +#[cfg(windows)]
 +fn host_ram_ok() -> bool {
++    use std::sync::Mutex;
++    const ANNOUNCE: std::time::Duration = std::time::Duration::from_secs(5);
++    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 +    let floor = host_ram_floor();
 +    if floor == 0 {
 +        return true;
 +    }
-+    commit_verdict(crate::host::available_physical_ram(), floor)
++    let free = crate::host::available_physical_ram();
++    let ok = commit_verdict(free, floor);
++    if !ok && matches!(free, Some(f) if f <= floor) {
++        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++        if last.is_none_or(|t| t.elapsed() >= ANNOUNCE) {
++            *last = Some(std::time::Instant::now());
++            drop(last);
++            tracing::warn!(
++                free_mb = free.unwrap_or(0) >> 20,
++                floor_mb = floor >> 20,
++                "the host is short of RAM: holding back host copies before the desktop pays for them"
++            );
++        }
++    }
++    ok
 +}
 +
  /// Bytes available under the indexed upload budget. The yes/no gate
  /// can stop at its guaranteed floor without querying the adapter.
  #[cfg(windows)]
-@@ -4769,6 +4815,53 @@ mod host_commit_gate {
+@@ -4769,6 +4839,53 @@ mod host_commit_gate {
          assert!(super::commit_verdict(None, 1_536 * mib), "a host that will not answer is not full");
      }
  

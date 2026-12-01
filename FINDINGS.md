@@ -1354,3 +1354,29 @@ into a refusal to upload once the host is nearly out, which is the difference
 between an engine that stops growing and a machine that stops working. Where the
 11.8 GB goes is still open: the memory map shows it is dominated by
 reservation, not residency, and the per-page views churn rather than leak.
+
+### The refusal that said nothing
+
+The first version of this gate refused correctly and reported nothing. That is
+the same defect this file records twice already - a switch that is in the binary
+and never speaks looks exactly like a switch that is missing - and it would have
+left the next reader with a queue that stopped and no reason for it.
+
+The commit gate had always announced itself every five seconds:
+
+```
+WARN victory_gpu::resource: the host is short of committed memory: holding back host copies until it recovers
+```
+
+The RAM gate now does the same, with the same interval so a host that sits just
+under the floor for a minute costs twelve lines rather than one per frame:
+
+```
+WARN victory_gpu::resource: the host is short of RAM: holding back host copies before the desktop pays for them
+```
+
+The distinction the two messages carry is the point of having both. "Short of
+committed memory" means the machine has promised more than it can back and will
+recover when a section is freed. "Short of RAM" means the machine cannot keep
+what it already promised resident, which is the state that starves the desktop,
+and no amount of commit headroom helps it.
