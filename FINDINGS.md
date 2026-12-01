@@ -1021,3 +1021,76 @@ The `initial 16 MB` on `E:` is also worth knowing about: `e:\pagefile.sys` is
 configured for up to 128 GB on the 33 MB/s USB drive and does not exist on disk.
 It is dormant, but if it ever activates it would be catastrophic for this
 workload. Leave it alone deliberately rather than by accident.
+
+## The allocation size is the diagnosis
+
+Three runs in a row died on a Rust allocation failure, and the sizes tell the
+whole story without any other instrument:
+
+| run | what failed to allocate |
+|---|---|
+| 2026-12-01 03:24 | `12582912` bytes (12.5 MB) |
+| 2026-12-01 04:31 | `2691861` bytes (2.7 MB) |
+| 2026-12-01 05:23 | `204816` bytes (204 KB) |
+
+A logic bug does not shrink. A process that runs out of commit does: each run
+got further into the world, each had less left, and each therefore died on a
+smaller request. **Read the size before reading anything else** - a 200 KB
+allocation failure is not a code path, it is a wall, and no amount of looking
+at the caller will move it.
+
+`RUST_BACKTRACE=1` was set for the last two of those runs and printed
+`skipping backtrace printing to avoid potential recursion`, because the
+backtrace itself needs memory to format. That is a useful confirmation rather
+than a disappointment: **a backtrace that cannot be printed is itself evidence
+of exhaustion.** Do not set out to symbolise a failure that refuses to
+symbolise; read the size instead.
+
+The other number that goes with it, from the last run's own accounting:
+
+```
+memory: 10642 MB private (9074 MB of it in memory;
+        the PC has 531 MB free and 1195 MB left to commit)
+memory map (139966 regions, 1533 ms):
+  the title's heaps                    4629 MB (1546 MB in memory)
+  views of the title's pages          13691 MB (3025 MB in memory)
+  process heap segments                 828 MB  (691 MB in memory)
+  write-combined                       2752 MB  (393 MB in memory)
+  other private allocations >= 1 MB    2204 MB (1699 MB in memory)
+  files and other mappings             9089 MB (2682 MB in memory)
+  programs and libraries                488 MB  (136 MB in memory)
+```
+
+`views of the title's pages` is the growth: 6,427 MB reserved at the first
+sample, 13,691 MB at the last. Those are `MapViewOfFile3` views of the
+pagefile-backed sections the physical page table owns, and each one charges
+commit as it is touched. This is why texture eviction, however well it works
+(it does now - 48 evictions in one run), cannot relieve this wall: the copies
+it releases are a different 1.5 GB.
+
+## A quiet switch is indistinguishable from a missing one
+
+`VICTORY_KEYS` (scripted input, so the account picker can be driven without
+focus and without a controller) had been used for several runs and had never
+logged anything. That was read as "the keys did not fire", and it was reported
+as a blocker.
+
+It was wrong. `scripted()` reported nothing because it had no reporting. Adding
+two lines - one when the list parses, one when each key is first held - settled
+the question in one run:
+
+```
+scripted keys parsed count=5 list=100:Enter,160:Enter,220:Enter,280:Enter,340:Enter
+scripted key held at=100.0 vk=13
+```
+
+The keys were arriving the whole time. The lesson generalises: **when a
+diagnostic switch produces no output, that is not evidence about the feature,
+it is evidence about the diagnostic.** Either it reports, or its silence means
+nothing. Every switch added to this layer should say something the first time
+it is consulted, and this one now does.
+
+One refinement worth keeping, because the first version cost a run: the press
+report was written on every poll, and the poll runs every frame, so 42 lines of
+`scripted key held` appeared for four presses. It now marks each offset once.
+Report once per event, not once per observation.

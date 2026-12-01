@@ -1,0 +1,46 @@
+diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
+index 838826e..7c42356 100644
+--- a/crates/victory-hle/src/modules/gameinput.rs
++++ b/crates/victory-hle/src/modules/gameinput.rs
+@@ -1227,13 +1227,29 @@ mod host {
+                     vk,
+                 ))
+             });
+-            (Instant::now(), keys.collect())
++            let keys: Vec<(Duration, u8)> = keys.collect();
++            // Said once, at the first poll: a run cannot otherwise tell "the
++            // key was sent and the title ignored it" from "the list never
++            // parsed", and both look like a title that will not advance.
++            tracing::info!(count = keys.len(), list = %list, "scripted keys parsed");
++            (Instant::now(), keys)
+         });
+         let (start, keys) = &*SCRIPT;
+         let now = start.elapsed();
++        // Reported once per key, not once per poll: the poll runs every frame,
++        // and a held key is reported many times a second otherwise.
++        static SAID: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+         keys.iter()
+             .filter(|&&(at, _)| (at..at + Duration::from_millis(200)).contains(&now))
+-            .map(|&(_, vk)| vk)
++            .map(|&(at, vk)| {
++                let mark = at.as_micros() as u64;
++                let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
++                if !said.contains(&mark) {
++                    said.push(mark);
++                    tracing::info!(at = at.as_secs_f64(), vk, "scripted key held");
++                }
++                vk
++            })
+             .collect()
+     }
+ 
+@@ -1247,6 +1263,9 @@ mod host {
+         }
+     }
+ 
++    #[cfg(test)]
++    mod host_verify_tests;
++
+     #[test]
+     fn host_pads_convert_to_console_pads() {
+         let pad = XINPUT_GAMEPAD {
