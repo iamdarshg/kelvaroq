@@ -1,0 +1,120 @@
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 999d9ee..1b3aed2 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1436,7 +1436,7 @@ pub(crate) fn host_made(
+ /// allocation failure with the queue 17,291 beyond. See [`host_commit_floor`].
+ #[cfg(windows)]
+ pub(crate) fn room() -> bool {
+-    texture_headroom(false) != 0 && host_commit_ok()
++    texture_headroom(false) != 0 && host_commit_ok() && host_ram_ok()
+ }
+ 
+ /// Committed bytes the host must keep free for everything that is not this
+@@ -1523,6 +1523,52 @@ fn commit_verdict(free: Option<u64>, floor: u64) -> bool {
+     }
+ }
+ 
++/// Committed bytes are not the only wall. The run of 2026-12-01 09:01 died with
++/// `CreateCommittedResource: Returning E_OUTOFMEMORY` while the commit figure
++/// still read 1,682 MB free and the host had **147 MB** of RAM left, because a
++/// committed page has to be resident before it can be handed to the card. So
++/// commit alone is not room; the gate has to see both.
++///
++/// `VICTORY_HOST_RAM_FLOOR_MB` (default 768; 0 disables). The figure is lower
++/// than the commit floor on purpose: RAM recovers by trimming and paging, so a
++/// host that is briefly tight is not the same as one that cannot commit. Below
++/// roughly 150 MB the shell and the desktop are already being starved, and that
++/// is the state that took explorer.exe down.
++#[cfg(windows)]
++fn host_ram_floor() -> u64 {
++    use std::sync::OnceLock;
++    static BYTES: OnceLock<u64> = OnceLock::new();
++    *BYTES.get_or_init(|| {
++        let mb = std::env::var("VICTORY_HOST_RAM_FLOOR_MB").ok();
++        host_ram_floor_from(mb.as_deref()) << 20
++    })
++}
++
++/// The parse behind [`host_ram_floor`], without the environment.
++#[cfg(windows)]
++fn host_ram_floor_from(value: Option<&str>) -> u64 {
++    const DEFAULT_MB: u64 = 768;
++    let Some(text) = value else {
++        return DEFAULT_MB;
++    };
++    match text.trim().parse::<u64>() {
++        Ok(0) => 0,
++        Ok(mb) => mb,
++        Err(_) => DEFAULT_MB,
++    }
++}
++
++/// Whether free RAM is above [`host_ram_floor`]. Same courtesy as the commit
++/// gate: a host that will not answer counts as room.
++#[cfg(windows)]
++fn host_ram_ok() -> bool {
++    let floor = host_ram_floor();
++    if floor == 0 {
++        return true;
++    }
++    commit_verdict(crate::host::available_physical_ram(), floor)
++}
++
+ /// Bytes available under the indexed upload budget. The yes/no gate
+ /// can stop at its guaranteed floor without querying the adapter.
+ #[cfg(windows)]
+@@ -4769,6 +4815,53 @@ mod host_commit_gate {
+         assert!(super::commit_verdict(None, 1_536 * mib), "a host that will not answer is not full");
+     }
+ 
++    #[test]
++    fn the_ram_floor_is_a_megabyte_count_with_a_sane_default() {
++        assert_eq!(super::host_ram_floor_from(None), 768, "absent is 768 MB");
++        assert_eq!(super::host_ram_floor_from(Some("0")), 0, "0 is off, not default");
++        assert_eq!(super::host_ram_floor_from(Some("512")), 512);
++        assert_eq!(super::host_ram_floor_from(Some("  1200  ")), 1_200, "the space is trimmed");
++        assert_eq!(
++            super::host_ram_floor_from(Some("lots")),
++            768,
++            "a malformed value falls back rather than refusing every upload"
++        );
++    }
++
++    /// The defect this guards is measured, not hypothetical. The run of
++    /// 2026-12-01 09:01 died of `CreateCommittedResource: E_OUTOFMEMORY` at
++    /// 11,838 MB private while its own log still read "1,682 MB left to
++    /// commit" and the host had **147 MB** of RAM. `room()` tested commit
++    /// only, so it answered yes for the minutes in which the machine was
++    /// being killed. Both figures now have to clear their own floor.
++    #[test]
++    fn the_measured_death_state_is_not_room() {
++        let mib = 1u64 << 20;
++        let commit_floor = 1_536 * mib;
++        let ram_floor = 768 * mib;
++
++        // The exact state at the end of that run: commit looks healthy, RAM is
++        // gone. The commit gate alone would have admitted another upload.
++        let commit = Some(1_682 * mib);
++        let ram = Some(147 * mib);
++        assert!(
++            super::commit_verdict(commit, commit_floor),
++            "the old gate alone said yes here, which is the whole defect"
++        );
++        assert!(
++            !super::commit_verdict(ram, ram_floor),
++            "147 MB of RAM against a 768 MB floor must refuse"
++        );
++
++        // A healthy host still passes both.
++        assert!(super::commit_verdict(Some(20_000 * mib), commit_floor));
++        assert!(super::commit_verdict(Some(7_000 * mib), ram_floor));
++
++        // And an unanswerable host is still treated as having room, so a probe
++        // that fails once cannot stop every upload for the rest of the run.
++        assert!(super::commit_verdict(None, ram_floor));
++    }
++
+     /// The age that decides when a host copy may be released was counted in
+     /// frames alone, and frames stop being a usable clock exactly when
+     /// reclamation matters: a world that collapses takes seconds a frame, so

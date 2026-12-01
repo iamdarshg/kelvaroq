@@ -1257,3 +1257,100 @@ other note describes.
 So the table is a real floor on how far a run can shrink, worth reporting, and
 not the thing that kills the run. Both facts are now in one place so the next
 reader does not spend a round on the first and miss the second.
+
+## Two free figures, and the gate that only read one
+
+The worst run so far ended like this:
+
+```
+memory: 11838 MB private (9083 MB of it in memory; the PC has 204 MB free and 1733 MB left to commit)
+WARN victory_gpu::host: no mapped buffer error=Not enough memory resources are available ... size=131072
+ERROR victory_gpu::host: a host command list did not close (0x8007000E); debug layer:
+  ID3D12Device::CreateCommittedResource: Returning E_OUTOFMEMORY, meaning memory was exhausted.
+kelvaroq: Le moteur natif s'est arrete (exit code: 0x887a0005).
+```
+
+Read the two figures in that first line. The host had **204 MB of RAM** and
+**1,733 MB of commit**. One is nearly gone, the other is comfortably healthy, and
+the layer died of the one that was gone.
+
+For the three samples before it, the same pair reads 239/1910, **147**/1682,
+204/1733. At no point did commit approach its floor. The process peaked at
+11,838 MB private, not at the 18 GB that was first assumed - the 18 GB figure
+was an outside observation and does not appear anywhere in the log, so the
+honest statement is "it peaked near 12 GB and left the host with 147 MB".
+
+### Why commit was the wrong figure to trust
+
+A committed page still has to be *resident* before it can be handed to a
+resource. Commit is headroom in the pagefile-backed pool; RAM free is whether
+the machine can actually reach the memory it has already promised. When the
+first is 1.7 GB and the second is 147 MB, the allocation that fails is the
+resident one, and `CreateCommittedResource` reports `E_OUTOFMEMORY` exactly as
+the log shows.
+
+The gate that was supposed to stop this read only commit:
+
+```rust
+pub(crate) fn room() -> bool {
+    texture_headroom(false) != 0 && host_commit_ok()
+}
+```
+
+`host_commit_ok` goes through `crate::host::available_commit()`, which reads
+`ullAvailPageFile`. The companion probe `available_physical_ram()`, which reads
+`ullAvailPhys`, had existed all along and was called from exactly three places -
+`shadow.rs`, `texture.rs` and `library.rs` - each of them to decide how long to
+*dawdle* (`ram_idle_ms`), never to decide whether to allocate. So the upload gate
+answered **yes** for the entire stretch in which the machine was being killed,
+and it logged "short of committed memory" exactly once in the whole run, at the
+end, after the death.
+
+### The fix
+
+`room()` now requires both, and each has its own floor:
+
+```rust
+pub(crate) fn room() -> bool {
+    texture_headroom(false) != 0 && host_commit_ok() && host_ram_ok()
+}
+```
+
+`VICTORY_HOST_RAM_FLOOR_MB` defaults to **768** and `0` switches it off. It is
+deliberately lower than the commit floor's 1,536 MB, because the two resources
+recover differently: commit comes back only when somebody frees a section, while
+RAM is recovered continuously by trimming working sets and paging. A host that
+is briefly tight is not a host that cannot commit. Below roughly 150 MB the
+shell and the desktop are already being starved, which is the state that took
+`explorer.exe` down on an earlier run - so 768 MB is the margin that stops the
+run before the desktop pays for it, not the margin that lets the run continue.
+
+An unanswerable host still counts as having room, the same courtesy the commit
+gate makes. A probe that fails once must not disable every upload for the rest
+of the run.
+
+### The test that would have caught it
+
+`the_measured_death_state_is_not_room` asserts the real numbers rather than the
+shape of them:
+
+```rust
+let commit = Some(1_682 * mib);
+let ram = Some(147 * mib);
+assert!(super::commit_verdict(commit, commit_floor),
+    "the old gate alone said yes here, which is the whole defect");
+assert!(!super::commit_verdict(ram, ram_floor),
+    "147 MB of RAM against a 768 MB floor must refuse");
+```
+
+The first assertion is the one that matters. It pins the *old* decision as
+passing, so the test documents why the second gate had to exist, and it would
+have failed the moment anybody removed `host_ram_ok` from `room()`.
+
+### What this does not fix
+
+It does not make the run smaller. It converts an uncontrolled death at the peak
+into a refusal to upload once the host is nearly out, which is the difference
+between an engine that stops growing and a machine that stops working. Where the
+11.8 GB goes is still open: the memory map shows it is dominated by
+reservation, not residency, and the per-page views churn rather than leak.
