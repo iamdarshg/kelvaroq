@@ -1,0 +1,53 @@
+diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
+index 10d732b..28132cd 100644
+--- a/crates/victory-gpu/src/copystat.rs
++++ b/crates/victory-gpu/src/copystat.rs
+@@ -531,6 +531,34 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
+ /// query of a region of gigabytes holds up other threads' memory calls
+ /// for its length (89 ms for the 6.2 GB pool), so it runs with every
+ /// sixth memory line only.
++/// The first walk of the address space, a few seconds after the engine starts
++/// and before any frame exists. The ordinary cadence in [`log_memory`] is driven
++/// from a frame, so it cannot describe the floor a run spends before the first
++/// one: measured three times with pool commit at 3000, 1200 and 800 MB, the
++/// engine reached 4.7-5.6 GB private and was dead inside 25 s having printed
++/// only the pool's own three lines. Whatever holds that floor had never been
++/// named, and it is the floor that decides whether this machine can start a run
++/// at all, so it is worth one thread on its own clock.
++pub(crate) fn start_early_walk() {
++    if !memory_map() {
++        return;
++    }
++    // Eight walks over the first minute. One walk said where the address space
++    // sat at six seconds; what it could not say is what grew between then and
++    // the death at twenty-five, and the interval is the whole question. Eight
++    // walks of a two-thousand-region space cost about 1.2 s of one thread in
++    // total, which is affordable in a diagnostics build and worth not guessing.
++    let _ = std::thread::Builder::new()
++        .name("victory-memory-map-early".into())
++        .spawn(|| {
++            for step in 1..=8u32 {
++                std::thread::sleep(std::time::Duration::from_secs(6));
++                tracing::info!(step, "early walk");
++                log_memory_map();
++            }
++        });
++}
++
+ fn log_memory_map() {
+     use windows_sys::Win32::System::Memory::{
+         MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE,
+diff --git a/crates/victory-gpu/src/device.rs b/crates/victory-gpu/src/device.rs
+index a136d5b..728599f 100644
+--- a/crates/victory-gpu/src/device.rs
++++ b/crates/victory-gpu/src/device.rs
+@@ -161,6 +161,9 @@ pub extern "system" fn create(
+     // SAFETY: checked non-null; the title passes its parameters and an id.
+     let (version, iid) = unsafe { (parameters.read(), &*iid) };
+     tracing::info!(version = format_args!("{version:#x}"), "D3D12.X device");
++    // The address space, a few seconds in, before the title has drawn anything.
++    // The per-frame cadence cannot reach here (see `start_early_walk`).
++    crate::copystat::start_early_walk();
+     if version != CHECKED_VERSION {
+         tracing::warn!(
+             version = format_args!("{version:#x}"),

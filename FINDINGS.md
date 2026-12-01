@@ -1405,3 +1405,34 @@ The floor is now 2,048 MB against a 1,200 MB kill floor, which leaves 848 MB in
 which the gate can hold uploads back while the run keeps presenting frames. The
 engine's own default stays at 768, because a bare engine does not know whether a
 watchdog exists; the launcher raises it to 2,048 because it does know.
+## The floor before the first frame
+
+Every run this session died inside twenty-five seconds having presented nothing,
+and the counters could not say why: `log_memory` is only reached from the
+per-frame statistics, and the address-space walk inside it fires on every sixth
+line, so a run with zero frames had zero walks. Three runs with the pool commit
+cap at 3000, 1200 and 800 MB all reached the same 4.7-5.6 GB and died, which
+ruled the pool out but named nothing else.
+
+`start_early_walk`, called from device creation, walks the space eight times
+over the first minute on its own thread. The first walk puts the state at six
+seconds: 4,557 MB of title heap reserved with **79 MB resident**, against 8,202
+MB of file and other host mappings with **1,784 MB resident**. Twelve seconds
+later the resident total has gone 2.0 GB to 8.7 GB, and the two lines that
+moved are
+
+    4,557 MB (79 MB)  ->  4,581 MB (454 MB)    the title's heaps
+    8,202 MB (1,784 MB) -> 9,088 MB (5,474 MB) files and other host mappings
+
+so the growth is residency, not reservation, and it is concentrated in views
+placed at host addresses. Those are the pool's slab views: `View::map` in
+`crates/victory-hle/src/modules/xmem.rs` uses `MapViewOfFile`, which places at
+a host address, whenever the section has no pre-reserved whole-section view.
+A 4,096-region walk costs 149 ms at six seconds and 1,062 ms at eighteen, which
+is the price of asking this question at all.
+
+What this means for the host: the engine's footprint before it renders anything
+is dominated by pool pages that are actually touched, not by anything it
+reserves, so a cap on how much the pool may *request* does not bound what it
+costs. The measured figure is 7,232 MB private at 27 seconds with the host at
+261 MB free, and that is the number a launcher gate has to survive.
