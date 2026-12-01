@@ -1152,3 +1152,40 @@ for doing nothing, make it say something.** Every time a diagnostic was added
 to a quiet path, the answer arrived in one run - the refused pipeline field, the
 refused page mapping, the wave-64 program, the scripted keys. Every time the
 answer stayed missing, the path had no voice.
+
+## When the fault pointer is 154 GB, it is a freed allocation and not a wall
+
+The failures this session fell into two shapes, and they need opposite
+responses:
+
+1. `read 0xffffffffffffffff` - the title dereferenced its own `-1` sentinel,
+   which it stored because a mapping was refused. A resource wall.
+2. `read 0x2400230008` - a pointer that is neither zero nor a sentinel but an
+   address far above every range in use. 0x2400230000 is about 154 GB. The
+   other live pointers in the same register dump (`0xe14d7f100`,
+   `0x6838303d0`, `0xd36944270`) are ordinary host addresses; this one is not
+   mapped at all.
+
+The second shape is a **use-after-free**: a field still holds where something
+used to be. It arrives at `0x52ecfd9`, reached from `0x52ecfbd
+mov rdx, qword ptr [rdi + 0x58]`, so the title read its own object field and
+found a dangling address there.
+
+The diagnostic that separates them is already in the build. Before blaming a
+wall, check the three counters this session added:
+
+- `physical pages freed` - if it never prints, the title never returns pages;
+- `XMemVirtualAlloc releases` - if it never prints, the title never releases
+  address space either;
+- `XMemMapPhysicalPages refused` - if it never prints, no mapping was refused.
+
+A run with **all three at zero** and a wild pointer cannot be a memory wall. In
+that run the host was healthy and the title read memory it had already given up.
+That is the opposite direction of effort from tuning budgets, which is where
+many earlier runs went.
+
+This is the fifth silent subsystem this session: the scripted keys, the release
+path, the free path, the map refusal and the pipeline refusal were all reporting
+nothing, and each silence was read as an answer. The pattern is strong enough to
+be a rule: **when a run fails, first ask what the layer is not saying, not what
+it is not doing.**
