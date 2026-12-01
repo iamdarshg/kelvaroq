@@ -1,0 +1,35 @@
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index cc169c1..6177645 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -674,6 +674,30 @@ fn allocate_physical(flags: u64, count: *mut usize, pages: *mut usize, pool: boo
+             index += 1;
+         }
+     }
++    // The page table is the one structure here that can only grow: numbers are
++    // handed out from a counter that nothing ever rewinds, because the title
++    // never calls `XMemFreePhysicalPages`. Each entry holds an `Arc` to its
++    // section, so a section the title has finished with stays reachable for as
++    // long as any of its page numbers is. That is not a leak in the allocator,
++    // but it is a floor under how far the run can shrink, and it was invisible:
++    // nothing reported the table's size at the moment it grew.
++    {
++        static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
++        let calls = ALLOCATIONS.fetch_add(1, Ordering::Relaxed) + 1;
++        if calls % 256 == 1 {
++            let mut handles: Vec<usize> =
++                physical.pages.values().map(|s| s.section.handle as usize).collect();
++            handles.sort_unstable();
++            handles.dedup();
++            tracing::info!(
++                allocations = calls,
++                pages_held = physical.pages.len(),
++                sections_held = handles.len(),
++                next_page = physical.next_page,
++                "the physical page table, which nothing rewinds"
++            );
++        }
++    }
+     1
+ }
+ 

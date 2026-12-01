@@ -1225,3 +1225,35 @@ A refused free is worse than a refused allocation: the title believes the bytes
 are gone and may ask for the same size again while the address space stays
 mapped, so the run grows and the growth is attributed to whatever allocated
 next.
+
+## The page table cannot shrink, and the arithmetic says that is fine
+
+`XMemAllocatePhysicalPages` hands out page numbers from `physical.next_page`,
+which starts at `0x10_0000` and is only ever added to:
+
+```
+let first = physical.next_page;
+physical.next_page += n * FRAMES;      // FRAMES = 16 for a 64 KiB page
+```
+
+Nothing rewinds it, because the title never calls `XMemFreePhysicalPages` (the
+counter added earlier reports zero calls in every run). Each entry in
+`physical.pages` holds an `Arc` to its section, so a section stays reachable for
+as long as any of its numbers is in the table.
+
+It is tempting to call that the leak. **The arithmetic says it is not, at this
+scale.** The title stores numbers as 21-bit `number >> 4` and rebuilds them with
+`<< 4`, so the addressable window ends at `0x2_0000_0000`. From `0x10_0000`
+that is 2,031,616 page slots, and at 64 KiB each it is **124 GiB of headroom**.
+A run that dies around 12 GB has used a tenth of the window.
+
+The same arithmetic closed a different question. The fault that ended the last
+run read `0x2400230008` - **144 GiB**, which is 136 GiB beyond the window the
+title can represent at all. A page number cannot produce that address, so the
+wild pointer did not come from number exhaustion or aliasing. It came from a
+stale pointer to something already released, which is the use-after-free the
+other note describes.
+
+So the table is a real floor on how far a run can shrink, worth reporting, and
+not the thing that kills the run. Both facts are now in one place so the next
+reader does not spend a round on the first and miss the second.
