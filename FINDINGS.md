@@ -1380,3 +1380,28 @@ committed memory" means the machine has promised more than it can back and will
 recover when a section is freed. "Short of RAM" means the machine cannot keep
 what it already promised resident, which is the state that starves the desktop,
 and no amount of commit headroom helps it.
+### A soft instrument below a hard one is dead code
+
+The RAM floor was first set to 768 MB. Two runs were launched to watch it work
+and neither ever printed its message, because an external watchdog was already
+killing the engine at 1,200 MB of free host RAM:
+
+```
+KILLING because the host has only 854 MB free (floor 1200 MB) while the engine holds 4748 MB
+KILLING because the host has only 253 MB free (floor 1200 MB) while the engine holds 4747 MB
+```
+
+Both kills are above 768, so the in-engine gate was never consulted in the only
+range where it could have acted, and every conclusion drawn from its silence
+would have been wrong. The watchdog was doing its job; the gate was placed where
+it could not run.
+
+The general rule this is an instance of: when a hard instrument and a soft one
+watch the same quantity, the soft one's threshold has to be the looser of the
+two, or it never fires. A gate is useful only if there is a band in which it
+refuses *and the run continues* - otherwise it is indistinguishable from absent.
+
+The floor is now 2,048 MB against a 1,200 MB kill floor, which leaves 848 MB in
+which the gate can hold uploads back while the run keeps presenting frames. The
+engine's own default stays at 768, because a bare engine does not know whether a
+watchdog exists; the launcher raises it to 2,048 because it does know.
