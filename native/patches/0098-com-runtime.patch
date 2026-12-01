@@ -1,0 +1,18 @@
+diff --git a/crates/victory-hle/src/host.rs b/crates/victory-hle/src/host.rs
+index 1863160..352b91f 100644
+--- a/crates/victory-hle/src/host.rs
++++ b/crates/victory-hle/src/host.rs
+@@ -48,6 +48,13 @@ impl Default for HostPolicy {
+             "oleaut32.dll",
+             "advapi32.dll",
+             "iphlpapi.dll",
++            // The COM runtime that `oleaut32.dll` links for itself: BSTR
++            // allocation and the marshalling stubs the title reaches through
++            // `SysAllocStringLen` live here. Measured 2026-12-02: every run
++            // refused it exactly once, so that path was half-loaded for the
++            // whole session - and the entry the imports come from cannot
++            // complete without this one.
++            "rpcrt4.dll",
+             // The title's crash handler writes minidumps with it (loaded by name).
+             "dbghelp.dll",
+             // Same APIs as the console's (XAudio2 ordinal 1 is XAudio2Create

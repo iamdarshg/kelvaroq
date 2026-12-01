@@ -1,0 +1,18 @@
+diff --git a/crates/victory-gpu/src/dxgi.rs b/crates/victory-gpu/src/dxgi.rs
+index 63af078..67aa0c5 100644
+--- a/crates/victory-gpu/src/dxgi.rs
++++ b/crates/victory-gpu/src/dxgi.rs
+@@ -266,7 +266,12 @@ fn display_size() -> (u32, u32) {
+ /// swap chain scale down, but it cannot get the cost of a larger one back.
+ #[cfg(windows)]
+ fn host_screen() -> Option<(u32, u32)> {
+-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
++    // The `windows` crate rather than `windows-sys`: this crate already links
++    // `Win32_UI_WindowsAndMessaging` through it (`host.rs` imports the module),
++    // while the `windows-sys` feature list here does not carry it. Measured
++    // 2026-12-02: the `windows-sys` form failed to compile without the
++    // diagnostics feature, which is an ordinary release build.
++    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+     let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+     let size = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+     ((640..=7680).contains(&size.0) && (360..=4320).contains(&size.1)).then_some(size)
