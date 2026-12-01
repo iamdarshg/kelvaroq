@@ -1436,3 +1436,53 @@ is dominated by pool pages that are actually touched, not by anything it
 reserves, so a cap on how much the pool may *request* does not bound what it
 costs. The measured figure is 7,232 MB private at 27 seconds with the host at
 261 MB free, and that is the number a launcher gate has to survive.
+## The 8 GB that was never ours
+
+Eighteen runs in a day, every one dying at 20-27 s, and every counter I had said
+the process was smaller than the machine. The counters were not wrong; they were
+answering a question I had not asked. `memory map` splits the address space by
+kind, and its last kind is `files and other mappings at host addresses`. For
+weeks I read that line as "the exe and some DLLs". It was 9,089 MB.
+
+Two instruments closed it. First a histogram of those mappings by whole
+allocation size, which reported a single mapping of `8192.00 MB`. Then
+`K32GetMappedFileNameW` on every one of them over 16 MiB, which printed:
+
+    8192 MB at 0x2893bf30000: \Device\HarddiskVolume3\Users\...\NVIDIA\DXCache\408da938415ef499.nvph
+    20 MB at 0x288ebc50000: no file (a pagefile-backed section)
+
+The driver's compiled-shader cache, mapped whole into the process that compiles
+shaders. That directory held 396 files and 11,134 MB; that one file was
+8,589,934,592 bytes exactly. Resident memory summed to 8,423 MB against an
+engine private of 7,263 MB, and the difference is this file-backed mapping. It
+is evictable, it is not private, and no budget of ours could ever have seen it.
+
+That is why every theory failed in the same way. Pool caps, commit gates, RAM
+floors and texture eviction all measure or bound *private* memory. A mapped file
+is none of those things.
+
+### What the measurement changed
+
+Before clearing the cache, the same flags gave 9,089 MB of host-address mappings
+with 5,483 MB resident. After clearing, 402 MB with 389 MB resident, and the only
+mapping left over 16 MiB was our own 372 MB pipeline library. The engine then ran
+**eleven minutes with memory flat at 9,510 MB** and zero crashes, where every
+previous run had died inside 27 s.
+
+The honest caveat: it was still on the account picker at 13 draws a frame. What
+the cache change bought was survival, not the world. Two separate things were
+being conflated - the title's own abort reporters, and a host that could not keep
+it alive long enough to reach one.
+
+### It is a workaround, and it grows back
+
+Clearing is safe by construction: a shader cache holds no user content and the
+driver recompiles what it needs. It also regrew 274 MB within 25 s. So the
+launcher clears it before every launch and prints how much it took:
+
+    driver cache   cleared 272 MB in 2 files (13 in use by the driver, left alone)
+
+The durable fix is not here yet. Either `DXCache` needs a size bound, or this
+title's compiles need to stop being the biggest producer on the machine. Until
+then, a launch that skips the clear is a launch that inherits every earlier run's
+garbage.

@@ -1,0 +1,65 @@
+diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
+index 28132cd..61618b9 100644
+--- a/crates/victory-gpu/src/copystat.rs
++++ b/crates/victory-gpu/src/copystat.rs
+@@ -706,6 +706,60 @@ fn log_memory_map() {
+         groups.len(),
+         biggest.join("; ")
+     );
++    // The host-address mappings (kind 8) by size, because that kind was the one
++    // that grew 1,784 MB to 5,474 MB in the first eighteen seconds of a run
++    // while every counter stayed quiet. A size names an owner: the pool's slabs
++    // are 64 MiB, the pipeline library is one file of its own length, and an
++    // unaccounted block shows up as a size nothing else produces.
++    let mut mapped: HashMap<usize, u64> = HashMap::new();
++    for r in regions.iter().filter(|r| r.3 && kind(r) == 8) {
++        *mapped.entry(whole.get(&r.0).copied().unwrap_or(0)).or_default() += r.2 as u64;
++    }
++    let mut mapped: Vec<(usize, u64)> = mapped.into_iter().collect();
++    mapped.sort_by_key(|m| std::cmp::Reverse(m.1));
++    let top: Vec<String> = mapped
++        .iter()
++        .take(12)
++        .map(|&(size, bytes)| format!("{:.2} MB x{}", size as f64 / (1 << 20) as f64, bytes >> 20))
++        .collect();
++    tracing::info!(
++        "memory map, host-address mappings by allocation size, the {} biggest of {}: {}",
++        top.len(),
++        mapped.len(),
++        top.join("; ")
++    );
++    // What the biggest host-address mapping actually is. A pagefile-backed
++    // section has no file name, which is the whole distinction: our own pool
++    // sections are pagefile-backed and a driver's or the runtime's are not.
++    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    let mut named: Vec<String> = Vec::new();
++    let mut seen: Vec<usize> = Vec::new();
++    for r in regions.iter().filter(|r| r.3 && kind(r) == 8) {
++        if seen.contains(&r.0) {
++            continue;
++        }
++        seen.push(r.0);
++        let bytes = whole.get(&r.0).copied().unwrap_or(0);
++        if bytes < 16 << 20 {
++            continue;
++        }
++        let mut name = [0u16; 512];
++        // SAFETY: our own process, a live address, and a buffer of the stated
++        // length in u16s that the call fills with a NUL-terminated path.
++        let n = unsafe {
++            K32GetMappedFileNameW(GetCurrentProcess(), r.1 as *const _, name.as_mut_ptr(), 512)
++        };
++        let path = if n > 0 {
++            String::from_utf16_lossy(&name[..n as usize])
++        } else {
++            "no file (a pagefile-backed section)".to_owned()
++        };
++        named.push(format!("{} MB at {:#x}: {path}", bytes >> 20, r.1));
++    }
++    if !named.is_empty() {
++        tracing::info!("memory map, what the big host-address mappings are: {}", named.join("; "));
++    }
+ }
+ 
+ /// Logs where the memory is: the process and the PC, then what this crate
