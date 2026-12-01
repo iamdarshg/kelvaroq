@@ -43,3 +43,9 @@ cargo build --release --locked
 .\.venv\Scripts\python -m unittest discover -v -s research/tests
 .\target\release\kelvaroq gpu
 ```
+
+## You need your own copy of the game
+
+Kelvaroq contains and distributes no game files, no game code, no assets, no
+keys and no download links. It only runs a game that you own and that you
+installed yourself from your own lawful copy.

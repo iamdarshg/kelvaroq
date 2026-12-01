@@ -25,3 +25,9 @@ In a 300-second warm-cache run on an RTX 5080, heavy frames had a median of **10
 Use 64-bit Windows, .NET Framework 4.8 for the desktop workspace, a Direct3D 12-capable GPU and driver, and a legally obtained local installation. Keep the extracted files together. The ZIP includes the native runtime, the reference interpreter and dependency notices.
 
 The native engine derives from VIctory and victory-fork, both GPL-3.0-or-later. The package includes their licence in `notices/native/LICENSE`, the build record in `native/build.json`, and the corresponding source in `sources/native.zip`.
+
+## You need your own copy of the game
+
+Kelvaroq contains and distributes no game files, no game code, no assets, no
+keys and no download links. It only runs a game that you own and that you
+installed yourself from your own lawful copy.
