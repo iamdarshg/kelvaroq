@@ -1486,3 +1486,59 @@ The durable fix is not here yet. Either `DXCache` needs a size bound, or this
 title's compiles need to stop being the biggest producer on the machine. Until
 then, a launch that skips the clear is a launch that inherits every earlier run's
 garbage.
+
+## The budget that stopped the loading screen
+
+Set 2026-12-01, measured the same evening, reverted and unset.
+
+`VICTORY_TEXTURE_BUDGET_MB` was set to 2000 in the launcher on the reasoning that
+reclamation needs a budget below the working set to create pressure. That
+reasoning was never measured; the first live run with the value refuted it.
+
+A run that otherwise presented 30 fps steadily sat on the title's key-art
+loading screen with:
+
+```
+textures picked by index: 5950 uploaded so far (1945 MB), 16855 waiting
+```
+
+16,855 textures were queued behind a 2000 MB budget that had already filled to
+1945 MB. The texture queue is exactly what a loading screen waits for, so a
+budget below the working set does not "let the queue push back" - it stops the
+loading screen from ever finishing. With the value unset the same run drained
+the queue to `0 waiting` and reached a second, different loading screen.
+
+The reclamation the budget was meant to arm is owed to two other things, both in
+place and measured: `VICTORY_TEXTURE_EVICT_FRAMES` counts wall clock as well as
+frames (patch 0085), and `room()` refuses on free RAM as well as on free commit
+(patch 0077), which is what sets the upload pressure reclamation needs. The
+budget was therefore both redundant and harmful.
+
+### The loading screen is not I/O bound
+
+Worth recording because the opposite is the obvious guess on this machine, whose
+streamed data sits on a 35 MB/s USB link:
+
+```
+E: disk read     0 B/s   (three 2-second samples, mid loading screen)
+D: disk read     0.1-0.3 MB/s
+```
+
+and the engine's own process counters: `ReadOperationCount` unchanged across a
+30-second window, `0.0 MB` read. Whatever the loading screen is waiting for, it
+is not the disk, so moving the 86 GB of streamed data onto the NVMe would not
+shorten it. What it is waiting for is the texture queue, and that queue is gated
+on host memory.
+
+### Two A/B results that closed hypotheses
+
+- **The D3D12 debug layer does not block startup.** With everything else equal,
+  `VICTORY_D3D12_DEBUG=1` produced a 2,099-line log with 22 fps lines and
+  `VICTORY_D3D12_DEBUG` unset in the other arm produced 4,361 lines with 24 fps
+  lines. Both ran past device creation. The startup deaths that looked like the
+  layer were host RAM contention at launch.
+- **Scripted keys do reach the title and do advance it.** `VICTORY_KEYS` at
+  70/120/160/200/250 s with a mix of Enter and Y moved the title from its account
+  picker to one key-art loading screen and then to a second, different one. The
+  draw count stays at 11-13 because those screens are 11-13 draw frames; open
+  world frames are in the hundreds.
