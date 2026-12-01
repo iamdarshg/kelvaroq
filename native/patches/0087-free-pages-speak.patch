@@ -1,0 +1,44 @@
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index 796cb51..289e7a5 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -665,10 +665,38 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
+     if pages.is_null() {
+         return 0;
+     }
++    /// Free calls and pages the title has handed back, so a run can say
++    /// whether it returns memory at all. A title that never frees and a layer
++    /// that never releases look identical from outside, and both look like a
++    /// leak; only the counter tells them apart.
++    static FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+     let mut physical = physical();
++    let mut gone = 0usize;
+     for i in 0..n {
+         // SAFETY: the title passes `n` page numbers.
+-        physical.pages.remove(&unsafe { *pages.add(i) });
++        if physical.pages.remove(&unsafe { *pages.add(i) }).is_some() {
++            gone += 1;
++        }
++    }
++    FREED.fetch_add(gone as u64, std::sync::atomic::Ordering::Relaxed);
++    let calls = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++    if calls % 256 == 1 {
++        // What the table still holds, by section: the figure that should fall
++        // once the title frees. Sections are shared, so counting them here is
++        // the only place both halves of the answer meet.
++        let mut handles: Vec<usize> = physical.pages.values().map(|s| s.section.handle as usize).collect();
++        handles.sort_unstable();
++        handles.dedup();
++        tracing::info!(
++            calls,
++            pages_freed = FREED.load(std::sync::atomic::Ordering::Relaxed),
++            pages_held = physical.pages.len(),
++            sections_held = handles.len(),
++            views_mapped = physical.views.len(),
++            gone_this_call = gone,
++            "physical pages freed"
++        );
+     }
+     1
+ }

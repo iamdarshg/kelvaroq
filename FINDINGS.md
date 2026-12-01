@@ -1094,3 +1094,33 @@ One refinement worth keeping, because the first version cost a run: the press
 report was written on every poll, and the poll runs every frame, so 42 lines of
 `scripted key held` appeared for four presses. It now marks each offset once.
 Report once per event, not once per observation.
+
+## A title that never frees and a layer that never releases look the same
+
+`XMemFreePhysicalPages` removed page numbers from the physical table and did
+nothing else. That is correct as far as it goes - the comment above it says
+pages still mapped stay readable through their views until unmapped - but it
+left one question unanswerable: **does the title return memory at all?**
+
+Three different worlds all produce the same log:
+
+1. the title never frees, so the table grows because the workload grows;
+2. the title frees, but the layer keeps the section alive, so the table shrinks
+   while commit does not;
+3. neither, and the apparent growth is something else entirely.
+
+The counters now separate them. `pages_held` and `sections_held` come from the
+table itself, `views_mapped` from the view map, and `pages_freed` accumulates
+what the title handed back. Printed every 256 calls, so a run that never frees
+still says so once, cheaply.
+
+The distinction matters because the two failure modes need opposite responses.
+If the title never frees, nothing in the layer can help and the wall is the
+workload. If the title frees and commit stays high, the layer is holding
+sections open and that is ours to fix - `title_memory_section_closed` exists
+to release the GPU side's charge for exactly this reason, and it only runs
+when the last `Arc<Section>` drops.
+
+This is the same lesson as the scripted-input switch, one layer down: **a
+subsystem that reports nothing is not evidence that it does nothing.** Both
+were silent, and both silences were read as answers.
