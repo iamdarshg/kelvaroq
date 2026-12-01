@@ -1,0 +1,62 @@
+diff --git a/crates/victory-hle/src/modules/xmem/virtual_memory.rs b/crates/victory-hle/src/modules/xmem/virtual_memory.rs
+index d225a9b..5de4f0f 100644
+--- a/crates/victory-hle/src/modules/xmem/virtual_memory.rs
++++ b/crates/victory-hle/src/modules/xmem/virtual_memory.rs
+@@ -63,12 +63,56 @@ extern "system" fn VirtualFreeEx(process: HANDLE, at: *mut c_void, size: usize,
+     if !local(process) {
+         return unsafe { mem::VirtualFreeEx(process, at, size, kind) };
+     }
++    // This is the path the title's own `VirtualFree` takes, which is why a
++    // counter on `XMemVirtualAlloc`'s release branch never fired: the title
++    // frees through the console's kernel call, not through the XMem one.
++    //
++    // A refused free is worse than a refused allocation. The title believes
++    // the bytes are gone and may ask for the same size again, while the
++    // address space stays mapped - so the run grows and the growth looks like
++    // a leak in whatever allocated next. Counting the refusals separately is
++    // the only way to see it.
++    static CALLS: AtomicUsize = AtomicUsize::new(0);
++    static RELEASED_MB: AtomicUsize = AtomicUsize::new(0);
++    static REFUSED_BOUNDARY: AtomicUsize = AtomicUsize::new(0);
++    static REFUSED_LAZY: AtomicUsize = AtomicUsize::new(0);
++    static FAILED_BY_HOST: AtomicUsize = AtomicUsize::new(0);
++    let counted = kind & MEM_RELEASE != 0;
++    if counted {
++        let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
++        if calls % 256 == 1 {
++            tracing::info!(
++                calls,
++                released_mb = RELEASED_MB.load(Ordering::Relaxed),
++                refused_boundary = REFUSED_BOUNDARY.load(Ordering::Relaxed),
++                refused_lazy = REFUSED_LAZY.load(Ordering::Relaxed),
++                failed_by_host = FAILED_BY_HOST.load(Ordering::Relaxed),
++                "VirtualFree releases the title asked for, and the ones refused"
++            );
++        }
++    }
+     let mut p = physical();
+-    if !boundaries(process, at) || !lazy::prepare(at as usize, size) {
++    if !boundaries(process, at) {
++        if counted {
++            REFUSED_BOUNDARY.fetch_add(1, Ordering::Relaxed);
++        }
++        return 0;
++    }
++    if !lazy::prepare(at as usize, size) {
++        if counted {
++            REFUSED_LAZY.fetch_add(1, Ordering::Relaxed);
++        }
+         return 0;
+     }
+     lazy::split_holes(at as usize, size);
+     let ok = unsafe { mem::VirtualFreeEx(process, at, size, kind) };
++    if counted {
++        if ok != 0 {
++            RELEASED_MB.fetch_add(size / MIB, Ordering::Relaxed);
++        } else {
++            FAILED_BY_HOST.fetch_add(1, Ordering::Relaxed);
++        }
++    }
+     if ok != 0 && kind == MEM_RELEASE {
+         retire(&mut p, at as usize, size.max(1));
+     }

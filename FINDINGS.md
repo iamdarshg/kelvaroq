@@ -1189,3 +1189,39 @@ path, the free path, the map refusal and the pipeline refusal were all reporting
 nothing, and each silence was read as an answer. The pattern is strong enough to
 be a rule: **when a run fails, first ask what the layer is not saying, not what
 it is not doing.**
+
+## The counter was on the wrong function
+
+Three counters were added to answer one question - does the title ever give
+memory back - and all three printed nothing:
+
+- `physical pages freed`, in `XMemFreePhysicalPages`;
+- `XMemVirtualAlloc releases`, in the XMem allocator's `MEM_RELEASE` branch;
+- and their absence was read as "the title never frees".
+
+That reading was wrong, and the way it was wrong is worth keeping. The title
+does not free through either of those. It frees through the console's kernel
+call, which the layer exports as **`VirtualFree`** from
+`crates/victory-hle/src/modules/xmem/virtual_memory.rs`. That path had no
+counter at all, so the title could have been freeing terabytes and every switch
+would have stayed silent.
+
+This is the same mistake as the release branch itself (guarded by
+`base.is_null()`, so releases logged nothing), one level up: **I instrumented
+the function I expected the title to use, not the function it actually calls.**
+The fix is always to grep for the export table first -
+`hle_export!(VirtualFree)` - and instrument the export, not the internal
+helper that happens to share its name.
+
+The new counter separates four outcomes, because they need different
+responses:
+
+- `released_mb` - the title freeing, as it should;
+- `refused_boundary` - the address was not one of ours;
+- `refused_lazy` - the lazy page path declined;
+- `failed_by_host` - Windows said no.
+
+A refused free is worse than a refused allocation: the title believes the bytes
+are gone and may ask for the same size again while the address space stays
+mapped, so the run grows and the growth is attributed to whatever allocated
+next.
