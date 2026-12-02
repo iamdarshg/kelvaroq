@@ -42,3 +42,5 @@ __pycache__/
 /start-*.ps1
 /INPUT-DESKTOP-FINDING.md
 /README-LOCAL.md
+# local only: mutes the engine session at the Core Audio level
+/mute-engine.ps1
