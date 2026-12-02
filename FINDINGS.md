@@ -1996,3 +1996,84 @@ Not yet chased to its cause.
 You must own your own copy of the title this layer runs. This repository
 contains and distributes no game files, no game code, no assets, no keys and
 no download links.
+
+## The load stall is my own RAM gate, not VRAM — and the card is 90% empty
+
+The texture queue was reported as "cancels rather than starves". That reading was
+wrong in its cause and right in its symptom. Read from `crates/victory-gpu/src`:
+
+`crates/victory-gpu/src/draw.rs:2183` `let mut room = crate::resource::room();`
+
+and `crates/victory-gpu/src/resource.rs:1439`:
+
+```rust
+pub(crate) fn room() -> bool { texture_headroom(false) != 0 && host_commit_ok() && host_ram_ok() }
+```
+
+So `room` is false if EITHER the card is out of space OR the host is short of RAM.
+When `room` is false, `draw.rs:2428-2444` refuses the slot and, because
+`full_card_pass()` is on by default, `draw.rs:2437`
+`host.texture_slot_held(index, write, frame + most)` parks it in
+`TextureQueue::held` (`descriptor/host.rs:548`). Those slots are not due while
+held, which is exactly the census pattern observed: `1,095 slots, 1 due, 0
+waiting for their memory` with `uploads_waiting_for_vram=1095`.
+
+Measured on one run, interleaved:
+
+```
+21:19:41  RAM-GATE  free=1792 floor=1800   <- gate closes
+21:19:41  CARD-FULL (the once-only line)
+21:19:55  RAM-GATE  free=1701 floor=1800
+21:19:55  census    slots=0 due=0 away=0   <- queue EMPTIED, nothing uploaded
+21:20:05  RAM-GATE  free=1441 floor=1800
+21:20:57  census    slots=1095 due=1 away=0
+```
+
+And the card at that same moment:
+
+```
+21:20:57  the card's own: budget 7188 MB, in use 883 MB, line90 6469, headroom 5586 MB
+```
+
+**5,586 MB of the card free, and the texture queue is refusing uploads.** The
+blocker is `host_ram_ok()` — a floor I set myself at 1800 MB. The card-full path
+fired exactly once in the whole run.
+
+### The A/B, and why this is not simply "turn the gate off"
+
+Same launcher, `VICTORY_HOST_RAM_FLOOR_MB=0`:
+
+```
+t+ 12s  priv 5494 MB  ws 1058 MB  host free 1121 MB
+watchdog: KILLING because the host has only 874 MB free (floor 1200 MB)
+          while the engine holds 5510 MB     (8 s after launch)
+```
+
+Against the gated run, which reached 9,541 MB private and lived three minutes at
+a flat 30 fps. So the gate buys survival and costs the load. The two are the
+same resource: the host has ~1,000 MB free of 23,764 MB before the engine starts,
+and a world load wants roughly 2 GB more than that.
+
+Occupancy at the moment of that measurement, none of it mine to take:
+
+```
+node    x18  5,616 MB   (this harness)
+python  x9   5,184 MB   (4,601 of it pid 22832, a KiCad relief refiner
+                         started 22:03 by another session)
+floorp  x17  2,410 MB
+```
+
+### What this changes
+
+* The load is not blocked by streaming, by VRAM, or by a layer defect. It is
+  blocked by free host RAM, and the layer's own courtesy gate converts "short of
+  RAM" into "never finish loading".
+* A floor above the watchdog (1800 vs 1200) turns a recoverable shortage into a
+  permanent stall; a floor below it lets the watchdog win the race instead. The
+  gate can only ever choose which way a run fails while the host is this full.
+* Nothing here is fixable from the layer side at this occupancy. Stated plainly
+  so the next attempt does not re-derive it.
+
+You must own your own copy of the title this layer runs. This repository
+contains and distributes no game files, no game code, no assets, no keys and
+no download links.
