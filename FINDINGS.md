@@ -1859,3 +1859,51 @@ harness), floorp x18 2,856 MB, Wispr Flow x11 1,370 MB, svchost x91 1,081 MB,
 Taskmgr 933 MB, msedgewebview2 x12 880 MB. Nothing was taken from the user. The
 ~4 GB shortfall between what a world load needs and what is available is
 occupancy, not a layer defect, and I am not going to claim a switch closes it.
+
+## Audio: the layer has no mute switch, so mute the session instead
+
+Every crate was grepped for `VICTORY_*AUDIO*`, `*SOUND*`, `*MUTE*`, `*VOLUME*`,
+`*XAUDIO*`, `*APU*`, `*DSP*`: **zero matches**. The audio modules
+(`crates/victory-hle/src/modules/{audio,apu,dsp}.rs`) read no environment at
+all, so there is nothing to set to keep the title quiet.
+
+`mute-engine.ps1` therefore mutes the engine's session at the Windows Core Audio
+level, by pid, leaving every other application alone. Proven end to end on a
+live session rather than assumed:
+
+```
+1 of 7 render sessions belong to floorp
+  pid 4264  muted=True   {0.0.0.00000000}.{46751525-...}|...\floorp.exe%b{...}|1%b4264
+muted: 1 session(s)
+...
+  pid 4264  muted=False  (restored)
+```
+
+The launcher runs it for a 90 second window on every launch, because the title
+opens its stream partway into startup rather than at the first frame, so a
+single pass at t=0 finds no session (`nothing muted: the engine has no audio
+session yet`). `-NoMute` skips it; `mute-engine.ps1 -Unmute` restores it.
+
+## A fourth way to die: system commit, not RAM
+
+One run ended with the engine at 8,484 MB private and **2,042 MB of host RAM
+still free**, so neither the RAM floor nor the private cap was the cause:
+
+```
+KILLING because the system has only 3 MB of commit left (floor 1500 MB);
+engine 8484 MB private, host free 2042 MB
+```
+
+followed in the log by `memory allocation of` ... and exit `0xffffffff`. That is
+the `0xc0000409` allocation-failure class seen before on this host. Three
+resource limits can each end a run and they are **not** interchangeable:
+
+| limit | what it measures | how it looks |
+|---|---|---|
+| private bytes cap | what the engine has committed | flat until the cap |
+| host free RAM | what can stay resident | watchdog at a free-RAM floor |
+| system commit | what the machine has promised | free RAM healthy, commit near zero |
+
+Only the first and second had a guard before this round; the commit line was
+added earlier and it is the one that fired here. Reporting the run as a RAM
+death would have been wrong.
