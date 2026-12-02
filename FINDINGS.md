@@ -1792,3 +1792,70 @@ layer defect, and no flag found in this pass closes it.
 You need your own copy of the game. Kelvaroq contains and distributes no game
 files, no game code, no assets, no keys and no download links. It only runs a
 game that you own and that you installed yourself from your own lawful copy.
+
+## The in-engine RAM gate must sit above the watchdog line, or it is dead code
+
+`VICTORY_HOST_RAM_FLOOR_MB` is read only by `host_ram_ok()`, whose only caller is
+`room()` in `crates/victory-gpu/src/resource.rs`. `room()` is the texture-upload
+gate, not an allocation gate: the section view path
+(`crates/victory-hle/src/modules/xmem.rs` `fn map` -> `MapViewOfFile3`) consults no
+host-memory gate at all. So the floor can only ever *refuse uploads*; it cannot
+stop the thing that actually grows at startup.
+
+That makes the ordering load-bearing. With the floor at 1024 MB and the external
+watchdog killing at 1200 MB, the watchdog always fired first and the gate never
+ran. Measured across four runs, every death was the external watchdog at
+`host free 862-1187 MB (floor 1200 MB)`, and the engine's own message never
+appeared. Raised to 1800 MB (600 MB above the watchdog line) the gate fires
+first and says so:
+
+```
+the host is short of RAM: holding back host copies before the desktop pays for
+them free_mb=1792 floor_mb=1800
+```
+
+So: a soft threshold that is tighter than the hard one is unreachable, and a
+threshold that is far looser than it (3000 MB) refuses every upload during the
+load screen and guarantees the load never finishes. The working band is a few
+hundred MB above the watchdog line.
+
+## The most stable run so far, and exactly where it stops
+
+Stock configuration, floor 1800 MB, no texture budget override:
+
+| t | private | host free | fps | texture queue |
+|---|---|---|---|---|
+| 20 s | 9,024 MB | 3,661 MB | 30.1 | - |
+| 60 s | 9,443 MB | 2,578 MB | 30.1 | - |
+| 100 s | 9,658 MB | 2,792 MB | 30.5 | 0 waiting |
+| 180 s | 9,541 MB | 3,024 MB | 30.0 | - |
+
+Private memory is **flat at 9.5 GB for three minutes**, the queue drains to zero,
+and the frame time is a steady 33.3 ms. This is the healthiest the layer has
+looked: no growth, no leak, no stutter. It is also not moving - draws stay at
+10-13 the whole time, which is account-picker territory, not open world.
+
+Two things end it. Pressing Enter (the picker's advance) pushes private memory
+from 9.5 GB to 10.7 GB within one sample and the watchdog kills at
+`host free 1187 MB`. Not pressing Enter leaves it alive and idle forever.
+
+## Negative results recorded so that they are not retried
+
+- **`VICTORY_TEXTURE_BUDGET_MB=3200` with `VICTORY_TEXTURE_EVICT_FRAMES=30`**: a
+  0-byte log and death at 347 MB in 8 s. A budget below the working set does not
+  make the queue push back, it makes the load screen never end. The launcher
+  default of leaving it unset is correct.
+- **`--console series-s`**: returns 6.3 GB of address space and not one byte of
+  RAM (resident 1,693 -> 1,768 MB across the memory map), so it neither helps nor
+  hurts the kill.
+- **`VICTORY_LAZY_REMAP=1`**: installs (`the lazy page handler is installed`) and
+  lowers the reservation, but every run that used it was killed early, so there is
+  still no matched-time comparison with a completed load.
+
+## Who is holding the machine (measured at the moment of a kill)
+
+Engine ~3 GB resident; everything else 18,973-19,093 MB: node x12 6,691 MB (this
+harness), floorp x18 2,856 MB, Wispr Flow x11 1,370 MB, svchost x91 1,081 MB,
+Taskmgr 933 MB, msedgewebview2 x12 880 MB. Nothing was taken from the user. The
+~4 GB shortfall between what a world load needs and what is available is
+occupancy, not a layer defect, and I am not going to claim a switch closes it.
