@@ -1721,3 +1721,74 @@ is the one thing that made this comparison possible at all - a previous
 attempt to measure it failed because the switch was silent and the remap
 counter stayed at 358 a second, indistinguishable from the feature being
 absent.
+
+## The startup growth is not gateable, and the gap is outside the process
+
+Two more levers were measured and both are inert for this failure, which
+further narrows what is left.
+
+### The RAM floor cannot slow the startup growth
+
+`VICTORY_HOST_RAM_FLOOR_MB` was raised 2048 -> 3000 on the theory that the
+engine would then refuse work before the watchdog's 1200 MB kill line. It
+changed nothing: the run died in the same place, 14 s in and at 5,975 MB
+private. Reading the source explains why, and it is a real limitation rather
+than a tuning miss:
+
+```
+resource.rs:1439: texture_headroom(false) != 0 && host_commit_ok() && host_ram_ok()
+resource.rs:1571: fn host_ram_ok() -> bool
+```
+
+`host_ram_ok()` is reached from exactly one place - `room()` - and `room()` is
+the texture-upload gate. The path that actually grows at startup is the
+section view:
+
+```
+xmem.rs:1264: fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool
+xmem.rs:1275:     MapViewOfFile3(
+```
+
+and that path consults no host-memory gate at all. So the floor can only ever
+stop a texture upload, never a view, which is the sequence that runs first.
+The useful conclusion is architectural: a host-RAM gate on the view path is
+the missing instrument, and it cannot be reached by a switch.
+
+### Series S halves the reservation and leaves the resident figure alone
+
+Same flags, same moment in startup, only `-Console` differs:
+
+| line in the memory map | Series X | Series S |
+|---|---|---|
+| the title's heaps | 4,558 MB (285 resident) | 2,919 MB (301 resident) |
+| views of the title's pages | 6,841 MB (10 resident) | 4,582 MB (10 resident) |
+| files and other mappings | 7,517 MB (375 resident) | 5,080 MB (375 resident) |
+| **resident total across the map** | **1,693 MB** | **1,768 MB** |
+
+So Series S gives back 6.3 GB of address space and not one byte of RAM, which
+is why it neither helps nor hurts the kill and why the earlier observation
+that it "turned the screen black" could never have been a memory effect.
+
+### Where the memory actually is
+
+At the moment of the kill the engine held roughly 3 GB resident. Everything
+else on the host held 19-20.5 GB:
+
+```
+6,691 MB  x12  node                 (the harness hosting this session)
+2,856 MB  x18  floorp               (the user's own browser)
+1,370 MB  x11  Wispr Flow
+1,081 MB  x91  svchost
+  933 MB  x1   Taskmgr
+  880 MB  x12  msedgewebview2
+```
+
+None of that is a job of mine and none of it was taken. The engine's own
+budget is not the binding constraint - the honest statement is that boot needs
+about 3-4 GB resident and the host has about 1.8 GB it can safely give once
+the watchdog's 1.2 GB floor is respected. That shortfall is occupancy, not a
+layer defect, and no flag found in this pass closes it.
+
+You need your own copy of the game. Kelvaroq contains and distributes no game
+files, no game code, no assets, no keys and no download links. It only runs a
+game that you own and that you installed yourself from your own lawful copy.

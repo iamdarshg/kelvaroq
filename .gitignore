@@ -11,3 +11,34 @@ __pycache__/
 *.xvd
 /local/
 /captures/
+
+# Local launchers and probes: machine-specific paths, absolute drive letters and
+# title identifiers that must never reach this repo.  Generic, so it names none.
+/play-*.ps1
+/*-max.ps1
+/check-drive.ps1
+/pad.ps1
+/focus.ps1
+/move-*.ps1
+/restructure-*.ps1
+/ram-cap.ps1
+/exp-run.ps1
+/launch-*.ps1
+*.bak-*
+*.orig
+/logs/
+/prof/
+/bench/
+/*-stage/
+/evict-scratch/
+/brightpatch-scratch/
+/upstream-merge/
+/pe-*.py
+/*-tune.ps1
+/keep-awake.ps1
+/watch-memory.ps1
+/cap.ps1
+/build-engine.ps1
+/start-*.ps1
+/INPUT-DESKTOP-FINDING.md
+/README-LOCAL.md
