@@ -2077,3 +2077,54 @@ floorp  x17  2,410 MB
 You must own your own copy of the title this layer runs. This repository
 contains and distributes no game files, no game code, no assets, no keys and
 no download links.
+
+## The upload gate asked the wrong question, and splitting it proved it
+
+`room()` answered one boolean for two unrelated questions: whether the card
+has space for another texture, and whether the host has room for the copy that
+is staged for it. When the host was short, the second question refused the
+upload — so the one action that *gives host memory back* was the action held
+off. Measured 2026-12-02: the card sat at 883 MB of a 7,188 MB budget while
+`room` answered false for a host shortage, 1,095 slots were parked in
+`TextureQueue::held`, and the world never finished loading.
+
+Patch 0099 splits it:
+
+- `resource.rs` — `room()` becomes `card_room() && host_room()`, with
+  `card_room()` = `texture_headroom(false) != 0` and `host_room()` =
+  `host_commit_ok() && host_ram_ok()`.
+- `draw.rs` — the texture pass asks `card_room()`, both at entry and at the
+  re-ask every 32 MiB. Host pressure now halves the per-frame staging budget
+  (`per_frame / 8`, floored at 16 MiB) instead of stopping the pass, so the
+  run keeps making progress while growth stays bounded.
+- `tiles.rs` — mip-level uploads ask `card_room()` for the same reason.
+
+Result, same title, same flags otherwise, log
+`max-20261202-230902.err.log`:
+
+| measure | before | after |
+|---|---|---|
+| `uploads_waiting_for_vram` | 1,095 | **0** |
+| `N waiting for their memory` | 1,095 | **0** |
+| card in use | 883 MB of 7,188 | 443-475 MB |
+| `the card has no room for more` | fired | never |
+
+The frame time improved in the same run (`0.4 fps, 2564.9 ms/frame` at 5 draws
+to `27.2 fps, 36.8 ms/frame` at 3 draws).
+
+**This does not close the memory problem, and the same runs show it.** Private
+bytes never exceeded 7,675 MB while host free RAM fell to 13 MB; a second run
+logged `free_mb=14 floor_mb=1800` four times in a row. The host's missing
+roughly 16 GB belongs to other processes (measured: `node` 5,588 MB across 18
+processes, `floorp` 2,876 MB, `msedgewebview2` 832 MB), and no engine-side
+change reaches it. The floor is a brake that keeps the desktop alive; removing
+it is not a fix, and one earlier attempt at that killed `explorer.exe`.
+
+The 1 GiB private reservations that appear in the map histogram are not a
+literal in the crates. Every `MEM_WRITE_WATCH` site was enumerated:
+`descriptor.rs:1364` and `pipeline.rs:861` and `watch.rs:1409` and
+`host.rs:9923,10086` are tests; `inplace.rs:811,954,1333` are probe-rig code
+with `const SIZE: usize = 64 * K64;`. The runtime site is
+`victory-hle/src/modules/xmem.rs:136`, where the title's own heaps are reserved
+with `kind |= MEM_WRITE_WATCH` — so those blocks are the title's heaps, and
+they grow because the title allocates, not because the layer reserves.

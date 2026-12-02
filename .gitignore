@@ -44,3 +44,7 @@ __pycache__/
 /README-LOCAL.md
 # local only: mutes the engine session at the Core Audio level
 /mute-engine.ps1
+# local only: engine patch generators and capture output
+/patch-*.ps1
+/named-big-regions.ps1
+/capture-*/

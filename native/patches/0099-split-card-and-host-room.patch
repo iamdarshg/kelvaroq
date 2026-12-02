@@ -1,0 +1,99 @@
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1435,9 +1435,35 @@ pub(crate) fn host_made(
+ /// peaking at 12,337-14,085 MB private — the run grew 38 MB/s and died of an
+ /// allocation failure with the queue 17,291 beyond. See [`host_commit_floor`].
+ #[cfg(windows)]
+ pub(crate) fn room() -> bool {
+-    texture_headroom(false) != 0 && host_commit_ok() && host_ram_ok()
++    card_room() && host_room()
++}
++
++/// Whether the card has room for another texture, whatever the host's own
++/// memory is doing. Kept apart from [`room`] on purpose.
++///
++/// An upload drops the host copy it was staged from
++/// (`crate::texture::unstage`), so pushing a texture to the card gives host
++/// memory back rather than taking it. Refusing that upload for the host's
++/// sake therefore hurts twice: measured 2026-12-02, `room` answered false for
++/// a host shortage while the card sat at 883 MB of a 7,188 MB budget
++/// (5,586 MB free), 1,095 slots were parked in `TextureQueue::held`
++/// (`descriptor/host.rs`), and the world never finished loading.
++#[cfg(windows)]
++pub(crate) fn card_room() -> bool {
++    texture_headroom(false) != 0
++}
++
++/// Whether the host has room for one more host copy: committed memory and
++/// free RAM both.
++///
++/// This is the gate for anything that *adds* host memory -- a copy made on
++/// first use, a staging buffer. It is deliberately not the gate for an
++/// upload that replaces such a copy.
++#[cfg(windows)]
++pub(crate) fn host_room() -> bool {
++    host_commit_ok() && host_ram_ok()
+ }
+ 
+ /// Committed bytes the host must keep free for everything that is not this
+ /// process, below which no new host copy of a title texture is made.
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -2166,8 +2166,19 @@ impl State {
+         static PER_FRAME_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+         let per_frame: u64 = *PER_FRAME_MB.get_or_init(|| {
+             std::env::var("VICTORY_TEXTURE_STAGE_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(192)
+         }) << 20;
++        // A host that is short of RAM slows this pass down; it does not stop
++        // it. Stopping it was the defect: the card stayed nearly empty while
++        // the queue grew and the load screen waited (2026-12-02). Staging is
++        // the one thing here that returns host memory, because each upload
++        // unstages the copy it came from, so the budget is divided rather
++        // than withheld -- an eighth, never below 16 MB.
++        let per_frame: u64 = if crate::resource::host_room() {
++            per_frame
++        } else {
++            (per_frame / 8).max(16 << 20)
++        };
+         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+         static SPENT: AtomicU64 = AtomicU64::new(0);
+         let frame = crate::frame::current();
+         if FRAME.swap(frame, Ordering::Relaxed) != frame {
+@@ -2179,9 +2190,9 @@ impl State {
+         // the run). The ones nothing names any more are let go, which
+         // makes room again: so the slots are still looked at (the pass
+         // returned here, and a slot whose texture had been streamed out
+         // kept its host copy for as long as the card was full).
+-        let mut room = crate::resource::room();
++        let mut room = crate::resource::card_room();
+         // Bytes uploaded by this pass since the card was last asked
+         // whether it has room: asked again every 32 MiB (a pass may upload
+         // 192 MB and more, and one asking a pass let the queue run some
+         // 400 MB past its line while the world loaded: run 193).
+@@ -2485,9 +2496,9 @@ impl State {
+             SPENT.fetch_add(bytes, Ordering::Relaxed);
+             since_asked += bytes;
+             if room && since_asked >= 32 << 20 {
+                 since_asked = 0;
+-                room = crate::resource::room();
++                room = crate::resource::card_room();
+             }
+             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+             match memory {
+diff --git a/crates/victory-gpu/src/tiles.rs b/crates/victory-gpu/src/tiles.rs
+--- a/crates/victory-gpu/src/tiles.rs
++++ b/crates/victory-gpu/src/tiles.rs
+@@ -395,9 +395,9 @@ impl Tiled {
+                     std::env::var_os("VICTORY_TEXTURE_LEVEL_BUDGET").is_some_and(|v| v == "1")
+                 });
+                 let bytes = if *BUDGET {
+                     crate::resource::texture_headroom(true)
+-                } else if crate::resource::room() {
++                } else if crate::resource::card_room() {
+                     u64::MAX
+                 } else {
+                     0
+                 };
