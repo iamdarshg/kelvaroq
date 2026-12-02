@@ -1907,3 +1907,92 @@ resource limits can each end a run and they are **not** interchangeable:
 Only the first and second had a guard before this round; the commit line was
 added earlier and it is the one that fired here. Reporting the run as a RAM
 death would have been wrong.
+
+## The engine renders the story loading screen; the blocker is the host, not a fault
+
+Captured with the engine's own capture path (`VICTORY_CAPTURE`) rather than a
+screen grab, because `PrintWindow` cannot read a flip-model swap chain. Frame
+2048 of a stock run is the full-resolution story art at 1920x1080, 1.86 MB:
+real rendered content, not a black screen and not the account picker. So the
+layer is not failing to draw. The remaining failures are all resources.
+
+Two consequences worth stating plainly:
+
+* The menu counts of 10-13 draws per frame are the *normal* count for these
+  screens. They are not a broken renderer.
+* Every run still ends at the watchdog, in `Prestream`, with the host out of
+  free RAM. There is no new engine fault to chase.
+
+## Naming the memory: `named-big-regions.ps1`
+
+`copystat` reports "other private allocations of 1 MB and more: 3 of
+1024.00 MB", which cannot say who allocated them, because a private allocation
+has no file behind it. `named-big-regions.ps1` walks the target with
+`VirtualQueryEx`, merges regions by `AllocationBase`, and names anything that
+has a file with `K32GetMappedFileNameW` — the technique that identified the
+8 GB NVIDIA DXCache mapping. It samples repeatedly and writes after each pass,
+so a run killed part-way still leaves the last snapshot.
+
+Measured at peak (~7.4 GB private), stable across three runs with different
+pool sizes:
+
+| size | address | kind | note |
+|---|---|---|---|
+| 2,199.0 MB | varies | private | not the pool: identical with 1536/1200 and 4096/3000 |
+| 1,172.0 MB | varies | private | likewise |
+| 596.0 / 563.0 MB | varies | private | |
+| 372.5 MB | varies | mapped | `cache\pipelines\host-pipelines.bin` |
+| 176.4 MB | varies | image | the translated title |
+| 256.0 MB | varies | mapped | `NVIDIA\DXCache\...nvph` |
+
+The pool is therefore **not** what holds the two big blocks: shrinking
+`VICTORY_UMA_POOL_OPEN_MB` to 1536 and commit to 1200 changed neither of them.
+An earlier note in this file said the pool "does not help"; this is the
+underlying reason, and it remains a negative result.
+
+## Series S is worth about 2 GB at the same instant
+
+Same flags, same moment, `--console series-x` against `--console series-s`:
+
+* series-x: peak private **7,572 MB**, watchdog kill at 46 s
+* series-s: peak private **5,560 MB**, watchdog kill at 36 s
+
+Both were still killed, but Series S reaches the same state with 2 GB less.
+It is not a fix on its own; it widens the margin. The launcher still defaults
+to series-x, which should be revisited once the load actually completes.
+
+## The texture queue pumps, it does not starve
+
+Per-sample upload rate over a Series S run:
+
+```
+21:19:24  up 206  wait 358     +23.3/s
+21:19:29  up 455  wait 431     +48.9/s
+21:19:34  up 562  wait 440     +19.8/s
+21:19:39  up 562  wait 440       0.0/s   <- stall begins
+21:19:55  up 562  wait   0       0.0/s   <- queue drains with NO uploads
+21:20:21  up 760  wait 266     +38.5/s
+21:20:31  up 844  wait 449       0.0/s
+21:20:57  up 844  wait 1095      0.0/s
+```
+
+The queue empty itself at 21:19:55 while the upload counter did not move, so
+those 440 slots were **cancelled**, not served. The title asks, waits, gives
+up, asks again. That is why raising the per-frame budget did nothing (a
+measured negative result earlier): on the frames the budget would have been
+spent there is nothing due.
+
+## 396 compute pipelines report unreadable lane bounds
+
+`wave_lanes()` in `crates/victory-gpu/src/pipeline/host.rs:696` reads PSV0
+offsets 16..20 and 20..24. Across one run: `wave_lanes=Some([0,
+4294967295])` **396 times** against `Some([32, 32])` **342 times**. The
+malformed value is `[0, u32::MAX]`, i.e. the field was read but holds a
+sentinel, so the lane policy cannot be applied to those pipelines. Every one
+of them still built and dispatched, so this is not the crash; it is a
+population of shaders whose wave requirement is unknown to the layer.
+Not yet chased to its cause.
+
+You must own your own copy of the title this layer runs. This repository
+contains and distributes no game files, no game code, no assets, no keys and
+no download links.
