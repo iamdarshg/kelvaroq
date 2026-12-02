@@ -1651,3 +1651,73 @@ pixels, made and thrown away. Changing the layer to answer the host screen by
 default is right on its own terms, but it does not recover this title's cost,
 because the title does not consult the answer before sizing its buffers. Said
 plainly here so the change is not mistaken for a win it did not deliver.
+
+## Three memory strategies measured at the same elapsed time
+
+The engine's peak private bytes are the difference between a run that reaches
+the world and one that does not, so the levers were compared at matched
+elapsed times rather than at their own peaks. Every run below used the same
+title, the same flags and the same cleared driver cache.
+
+| strategy | t | private | host RAM free | commit free |
+|---|---|---|---|---|
+| eager mapping, pool committed 3000 MB | 90 s | 9,548 MB | 3,041 MB | 4,239 MB |
+| eager mapping, pool committed 1500 MB | 45 s | 8,980 MB | 4,599 MB | 5,769 MB |
+| eager mapping, pool committed 1500 MB | 200 s | 11,281 MB | 673 MB | 2,965 MB |
+| `VICTORY_LAZY_REMAP=1` | 15 s | 7,283 MB | 1,382 MB | 5,899 MB |
+| `VICTORY_LAZY_REMAP=1` | 20 s | 7,416 MB | 1,322 MB | 5,746 MB |
+
+The last row is not a peak: the run was killed by the host floor
+(`the host has only 1170 MB free (floor 1200 MB) while the engine holds
+7472 MB`). It never had the chance to grow, so the lazy figure at 20 s is a
+lower bound on what it would have cost, not a measurement of its ceiling.
+
+### What the memory map showed, before and after
+
+At 11.3 GB private the eager run's accounting read:
+
+```
+the title's heaps                4,629 MB (1,556 MB in memory)
+views of the title's pages       11,158 MB (1,563 MB in memory)   <-- 84% reservation
+process heap segments              815 MB (  810 MB in memory)
+write-combined                   2,820 MB (  601 MB in memory)
+other private allocations 1 MB+  2,178 MB (2,111 MB in memory)
+files and other mappings         7,789 MB (  438 MB in memory)
+programs and libraries             488 MB (  204 MB in memory)
+```
+
+and the same walk with lazy remapping on read `views of the title's pages
+6,500 MB (257 MB in memory)`. So the lever acts exactly where it was
+predicted to act: the reservation side of the section views, not the resident
+side. This is why every private-bytes budget set from the resident counters
+was surprised - 84 per cent of that line is address space that eager
+`MapViewOfFile3` charges the moment each page is mapped, and only the lazy
+handler can avoid making those views at all.
+
+### The pool cap is a true 1:1 lever that costs more than it saves
+
+`VICTORY_UMA_POOL_COMMIT_MB=1500` produced `pool_charge_mib=1499
+pool_budget_mib=768`, which confirms the exact relationship: the charge
+tracks the cap, not the request. But at that cap the texture queue stalled at
+`2512 uploaded so far (833 MB), 10235 waiting`, against roughly double the
+uploaded count at the default cap. The queue is what the loading screen waits
+on, so shrinking the pool trades engine memory for load time and never gets
+the world on screen. Recorded as a negative result so it is not retried as a
+win.
+
+### The binding limit moved, and it is no longer the engine
+
+In every one of the runs above the kill came from the host side, not from the
+engine's own budget: `the host has only 1170 MB free (floor 1200 MB) while the
+engine holds 7472 MB`, and earlier `... 772 MB free ... while the engine holds
+6530 MB`. On a 23.7 GB host whose user-space processes hold 15-18 GB, the
+engine is stopped at 6.5-7.5 GB - below every peak a run has ever needed to
+reach the world. The honest reading is that the remaining gap is occupancy,
+not a layer defect, and that no flag can close it.
+
+Measured limit of the instruments, stated plainly: `VICTORY_LAZY_REMAP` is
+read once and announces itself (`the lazy page handler is installed`), which
+is the one thing that made this comparison possible at all - a previous
+attempt to measure it failed because the switch was silent and the remap
+counter stayed at 358 a second, indistinguishable from the feature being
+absent.
